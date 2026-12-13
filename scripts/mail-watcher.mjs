@@ -2,16 +2,18 @@
 /**
  * Cross-platform zero-LLM silent mail watcher for `agy-agent-mail`.
  *
- * Designed for Linux `systemd` user timers and Windows Task Scheduler:
- * - Exits `0` with zero stdout (0 LLM tokens) when no new actionable messages exist.
- * - Deduplicates seen message IDs in `PLUGIN_DATA` / `os.tmpdir()` and ignores
- *   self-authored messages to prevent notification or dispatch loops.
- * - Uses an atomic PID lockfile separate from completion/dispatch state.
- * - `--mode notify` (default): prints compact JSON and optionally posts to a
- *   user-configured webhook URL from an environment variable.
- * - `--mode dispatch` (strictly opt-in): invokes a bounded one-shot `agy` run
- *   via argv (`shell: false`, zero subject interpolation) with cooldown and
- *   hourly rate caps.
+ * Modes:
+ * - `--mode notify` (default, 0 LLM tokens): prints compact JSON and optionally
+ *   POSTs to a user-configured HTTP(S) webhook env var.
+ * - `--mode herdr` (observable supervised mode): finds an idle Herdr pane/agent
+ *   matching `--cwd` (or `--herdr-pane`), emits a best-effort toast notification,
+ *   and stages the prompt without submitting (`--herdr-stage`, default) or submits
+ *   via `herdr agent prompt` (`--herdr-submit`). Does NOT consume `seenIds` if no
+ *   idle pane is available (unless `--herdr-fallback-notify` is explicitly set).
+ * - `--mode dispatch` (opt-in headless mode): enforces sender/tag gates, cooldown,
+ *   hourly rate cap, optional `--worktree` git worktree isolation, `shell: false`
+ *   non-interpolated argv, and automatic `[FAILED]`/`[STALLED]` Agent Mail reply
+ *   + webhook alerting on non-zero exit or timeout.
  */
 
 import { spawnSync } from "node:child_process";
@@ -28,25 +30,61 @@ import {
   normalizeWorkspacePath,
   parseHttpUrl,
   readJsonFileStatus,
+  redactSecretsSingleLine,
+  replyMessage,
   resolveDataDirs,
+  resolveGitWorktreeParent,
+  sanitizeId,
   sanitizeSingleLine,
+  sendMessage,
   writeFileAtomic,
 } from "./mail-lib.mjs";
 
 export const DEFAULT_DISPATCH_COOLDOWN_MS = 300_000;
 export const DEFAULT_DISPATCH_MAX_PER_HOUR = 6;
 export const DEFAULT_DISPATCH_TIMEOUT_MS = 180_000;
+export const MAX_DISPATCH_TIMEOUT_MS = 2_700_000; // 45 minutes
 export const MAX_DISPATCH_IDS = 10;
 export const MAX_SEEN_IDS = 500;
 export const LOCK_STALE_MS = 10 * 60 * 1_000;
 
 const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
 const WIN_CMD_SHIM_RE = /\.(?:cmd|bat)$/i;
+const VALID_AGY_MODES = new Set(["accept-edits", "auto", "plan"]);
+const PRINT_TIMEOUT_RE = /^(?:0|(?:\d+(?:ms|s|m|h))+)$/;
+const HERDR_IDLE_STATUSES = new Set(["idle", "done"]);
+const HERDR_BUSY_STATUSES = new Set(["working", "blocked"]);
+
+function execSyncSafe(spawnImpl, bin, args, cwd, timeout) {
+  return spawnImpl(bin, args, {
+    cwd,
+    shell: false,
+    encoding: "utf8",
+    timeout,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+}
+
+function saveWatcherState(statePath, prev, patch) {
+  writeFileAtomic(statePath, `${JSON.stringify({ ...prev, ...patch }, null, 2)}\n`);
+}
+
+function isRootDirectory(normPath) {
+  return normPath === "/" || /^[a-z]:$/i.test(normPath);
+}
 
 function parsePositiveInt(raw, fallback, min, max) {
   const n = Number.parseInt(String(raw ?? "").trim(), 10);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, n));
+}
+
+function splitCsv(raw) {
+  return String(raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 /**
@@ -60,6 +98,15 @@ export function parseWatcherArgs(argv = process.argv.slice(2)) {
     mode: "notify",
     webhookEnv: "",
     agyBin: "agy",
+    agyMode: "",
+    printTimeout: "",
+    herdrBin: "herdr",
+    herdrPane: "",
+    herdrSubmit: false,
+    herdrFallbackNotify: false,
+    worktree: false,
+    allowFrom: [],
+    requireTag: "",
     dispatchAll: false,
     cooldownMs: DEFAULT_DISPATCH_COOLDOWN_MS,
     maxPerHour: DEFAULT_DISPATCH_MAX_PER_HOUR,
@@ -87,23 +134,50 @@ export function parseWatcherArgs(argv = process.argv.slice(2)) {
       opts.dryRun = true;
     } else if (arg === "--dispatch-all") {
       opts.dispatchAll = true;
+    } else if (arg === "--worktree") {
+      opts.worktree = true;
+    } else if (arg === "--herdr-submit") {
+      opts.herdrSubmit = true;
+    } else if (arg === "--herdr-stage") {
+      opts.herdrSubmit = false;
+    } else if (arg === "--herdr-fallback-notify") {
+      opts.herdrFallbackNotify = true;
     } else if (arg === "--cwd" && tokens[i + 1]) {
       opts.cwd = tokens[++i];
     } else if (arg === "--config" && tokens[i + 1]) {
       opts.configPath = tokens[++i];
     } else if (arg === "--mode" && tokens[i + 1]) {
       const m = String(tokens[++i]).trim().toLowerCase();
-      opts.mode = m === "dispatch" ? "dispatch" : "notify";
+      opts.mode = m === "dispatch" ? "dispatch" : m === "herdr" ? "herdr" : "notify";
     } else if (arg === "--webhook-env" && tokens[i + 1]) {
       opts.webhookEnv = tokens[++i];
     } else if (arg === "--agy-bin" && tokens[i + 1]) {
       opts.agyBin = tokens[++i];
+    } else if (arg === "--agy-mode" && tokens[i + 1]) {
+      const m = String(tokens[++i]).trim().toLowerCase();
+      if (VALID_AGY_MODES.has(m)) opts.agyMode = m;
+    } else if (arg === "--print-timeout" && tokens[i + 1]) {
+      const val = String(tokens[++i]).trim();
+      if (PRINT_TIMEOUT_RE.test(val)) opts.printTimeout = val;
+    } else if (arg === "--herdr-bin" && tokens[i + 1]) {
+      opts.herdrBin = tokens[++i];
+    } else if (arg === "--herdr-pane" && tokens[i + 1]) {
+      opts.herdrPane = tokens[++i].trim();
+    } else if (arg === "--allow-from" && tokens[i + 1]) {
+      opts.allowFrom.push(...splitCsv(tokens[++i]));
+    } else if (arg === "--require-tag" && tokens[i + 1]) {
+      opts.requireTag = String(tokens[++i]).trim();
     } else if (arg === "--cooldown-ms" && tokens[i + 1]) {
       opts.cooldownMs = parsePositiveInt(tokens[++i], DEFAULT_DISPATCH_COOLDOWN_MS, 0, 86_400_000);
     } else if (arg === "--max-per-hour" && tokens[i + 1]) {
       opts.maxPerHour = parsePositiveInt(tokens[++i], DEFAULT_DISPATCH_MAX_PER_HOUR, 1, 60);
     } else if (arg === "--dispatch-timeout-ms" && tokens[i + 1]) {
-      opts.dispatchTimeoutMs = parsePositiveInt(tokens[++i], DEFAULT_DISPATCH_TIMEOUT_MS, 5_000, 900_000);
+      opts.dispatchTimeoutMs = parsePositiveInt(
+        tokens[++i],
+        DEFAULT_DISPATCH_TIMEOUT_MS,
+        5_000,
+        MAX_DISPATCH_TIMEOUT_MS,
+      );
     } else if (arg === "--limit" && tokens[i + 1]) {
       opts.limit = parsePositiveInt(tokens[++i], 20, 1, 50);
     }
@@ -111,8 +185,8 @@ export function parseWatcherArgs(argv = process.argv.slice(2)) {
   return opts;
 }
 
-function watcherKey(config, cwd) {
-  const material = `${config.serverUrl}|${config.hubProject}|${config.agent}|${normalizeWorkspacePath(cwd)}`;
+function watcherKey(config, cwd, platform = process.platform) {
+  const material = `${config.serverUrl}|${config.hubProject}|${config.agent}|${normalizeWorkspacePath(cwd, platform)}`;
   return crypto.createHash("sha256").update(material).digest("hex").slice(0, 16);
 }
 
@@ -218,26 +292,82 @@ function summarizeMessage(m) {
     importance: sanitizeSingleLine(m.importance || "normal", 16).toLowerCase(),
     ack_required: m.ack_required === true,
     topic: m.topic ? sanitizeSingleLine(m.topic, 48) : null,
+    thread_id: m.thread_id ?? null,
     created_ts: typeof m.created_ts === "string" ? m.created_ts : null,
   };
 }
 
 /**
- * Build safe non-interpolated argv for `--mode dispatch`.
- * References ONLY numeric message IDs + hubProject + agent — never untrusted subjects or bodies.
+ * Filter messages by optional `allowedFrom` sender allowlist and `requireTag` subject/first-line tag.
+ * @param {Array<Record<string, any>>} messages
+ * @param {{ allowedFrom?: string[], requireTag?: string }} gate
+ */
+export function applyExecutionGate(messages, gate = {}) {
+  const allowedSet = new Set(
+    (Array.isArray(gate.allowedFrom) ? gate.allowedFrom : [])
+      .map((s) =>
+        String(s || "")
+          .trim()
+          .toLowerCase(),
+      )
+      .filter(Boolean),
+  );
+  const reqTag = String(gate.requireTag || "")
+    .trim()
+    .toLowerCase();
+
+  return messages.filter((m) => {
+    if (allowedSet.size > 0) {
+      const from = String(m?.from || "")
+        .trim()
+        .toLowerCase();
+      if (!allowedSet.has(from)) return false;
+    }
+    if (reqTag) {
+      const subject = String(m?.subject || "").toLowerCase();
+      const firstBodyLine = String(m?.body_md || "")
+        .split(/\r?\n/, 1)[0]
+        .toLowerCase();
+      if (!subject.includes(reqTag) && !firstBodyLine.includes(reqTag)) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Build safe non-interpolated prompt referencing ONLY numeric message IDs + hubProject + agent.
+ * Never embeds untrusted message subjects or bodies.
  * @param {{ hubProject: string, agent: string }} config
  * @param {Array<Record<string, any>>} messages
- * @returns {string[]}
+ * @returns {string}
  */
-export function buildDispatchArgv(config, messages) {
+export function buildDispatchPrompt(config, messages) {
   const ids = messages
     .map((m) => String(m?.id ?? "").trim())
     .filter((id) => /^\d+$/.test(id))
     .slice(0, MAX_DISPATCH_IDS);
   const idList = ids.length > 0 ? ids.map((id) => `#${id}`).join(", ") : "unread messages";
   const extra = messages.length > MAX_DISPATCH_IDS ? ` (+${messages.length - MAX_DISPATCH_IDS} more)` : "";
-  const prompt = `Check agent-mail inbox (project_key: ${JSON.stringify(config.hubProject)}, agent_name: ${JSON.stringify(config.agent)}) for ${idList}${extra}, acknowledge ack_required messages, and handle according to repository boundaries.`;
-  return ["--prompt", prompt];
+  return `Check agent-mail inbox (project_key: ${JSON.stringify(config.hubProject)}, agent_name: ${JSON.stringify(config.agent)}) for ${idList}${extra}, acknowledge ack_required messages, and handle according to repository boundaries.`;
+}
+
+/**
+ * Build safe non-interpolated argv for `--mode dispatch`.
+ * @param {{ hubProject: string, agent: string }} config
+ * @param {Array<Record<string, any>>} messages
+ * @param {{ agyMode?: string, printTimeout?: string }} [opts]
+ * @returns {string[]}
+ */
+export function buildDispatchArgv(config, messages, opts = {}) {
+  const argv = [];
+  if (opts.agyMode && VALID_AGY_MODES.has(opts.agyMode)) {
+    argv.push("--mode", opts.agyMode);
+  }
+  if (opts.printTimeout && PRINT_TIMEOUT_RE.test(opts.printTimeout)) {
+    argv.push("--print-timeout", opts.printTimeout);
+  }
+  argv.push("--prompt", buildDispatchPrompt(config, messages));
+  return argv;
 }
 
 function resolveWebhookUrl(opts, env) {
@@ -268,6 +398,297 @@ async function postWebhookSafe(webhookUrl, payload, fetchImpl) {
   }
 }
 
+function parseJsonSafe(raw) {
+  try {
+    return JSON.parse(String(raw || "").trim());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inspect live Herdr agents/panes via `herdr agent list` / `herdr pane list` (`shell: false`)
+ * and pick the best matching idle pane for `cwd` or explicit `paneId`.
+ * @param {{ herdrBin: string, herdrPane?: string, cwd: string, platform: string, spawnImpl: typeof spawnSync }} params
+ */
+export function findHerdrTargetPane({ herdrBin, herdrPane, cwd, platform, spawnImpl }) {
+  const agentRun = execSyncSafe(spawnImpl, herdrBin, ["agent", "list"], cwd, 5_000);
+  const paneRun = execSyncSafe(spawnImpl, herdrBin, ["pane", "list"], cwd, 5_000);
+
+  const agentOk = !agentRun?.error && agentRun?.status === 0;
+  const paneOk = !paneRun?.error && paneRun?.status === 0;
+  if (!agentOk && !paneOk) {
+    return { ok: false, reason: "herdr_unavailable" };
+  }
+
+  const parsedAgents = agentOk ? parseJsonSafe(agentRun.stdout) : null;
+  const parsedPanes = paneOk ? parseJsonSafe(paneRun.stdout) : null;
+  const rawAgents = Array.isArray(parsedAgents?.result?.agents)
+    ? parsedAgents.result.agents
+    : Array.isArray(parsedAgents?.agents)
+      ? parsedAgents.agents
+      : [];
+  const rawPanes = Array.isArray(parsedPanes?.result?.panes)
+    ? parsedPanes.result.panes
+    : Array.isArray(parsedPanes?.panes)
+      ? parsedPanes.panes
+      : [];
+
+  // Deduplicate by pane_id, preferring richer entries from `agent list`
+  const byPaneId = new Map();
+  for (const item of [...rawPanes, ...rawAgents]) {
+    if (!item || typeof item !== "object") continue;
+    const pid = String(item.pane_id || item.paneId || item.id || "").trim();
+    if (!pid) continue;
+    const prev = byPaneId.get(pid) || {};
+    byPaneId.set(pid, { ...prev, ...item, pane_id: pid });
+  }
+  const allPanes = [...byPaneId.values()];
+  if (allPanes.length === 0) {
+    return { ok: false, reason: "no_matching_pane" };
+  }
+
+  let matched = [];
+  if (herdrPane) {
+    matched = allPanes.filter((p) => p.pane_id === herdrPane);
+  } else {
+    const targetNorm = normalizeWorkspacePath(cwd, platform);
+    const targetParent = normalizeWorkspacePath(resolveGitWorktreeParent(cwd), platform);
+    const targets = [targetNorm, targetParent].filter(Boolean);
+
+    const exact = [];
+    const nested = [];
+    for (const p of allPanes) {
+      const paneDirs = [p.foreground_cwd, p.cwd]
+        .map((d) => normalizeWorkspacePath(String(d || ""), platform))
+        .filter(Boolean);
+      if (paneDirs.some((d) => targets.includes(d))) {
+        exact.push(p);
+      } else if (
+        paneDirs.some(
+          (d) =>
+            !isRootDirectory(d) &&
+            targets.some((t) => !isRootDirectory(t) && (d.startsWith(`${t}/`) || t.startsWith(`${d}/`))),
+        )
+      ) {
+        nested.push(p);
+      }
+    }
+    matched = exact.length > 0 ? exact : nested;
+  }
+
+  if (matched.length === 0) {
+    return { ok: false, reason: "no_matching_pane" };
+  }
+
+  const idle = matched.filter((p) => {
+    const status = String(p.agent_status || "").toLowerCase();
+    return HERDR_IDLE_STATUSES.has(status);
+  });
+
+  if (idle.length > 0) {
+    idle.sort((a, b) => Number(Boolean(b.focused)) - Number(Boolean(a.focused)));
+    return { ok: true, pane: idle[0] };
+  }
+
+  const busy = matched.some((p) => HERDR_BUSY_STATUSES.has(String(p.agent_status || "").toLowerCase()));
+  return {
+    ok: false,
+    reason: busy ? "pane_busy" : "no_idle_agent_pane",
+    matchedPaneIds: matched.map((p) => p.pane_id),
+  };
+}
+
+function sendHerdrToastSafe({ herdrBin, cwd, title, body, spawnImpl }) {
+  try {
+    const res = execSyncSafe(spawnImpl, herdrBin, ["notification", "show", title, "--body", body], cwd, 3_000);
+    return { sent: !res?.error && res?.status === 0 };
+  } catch {
+    return { sent: false };
+  }
+}
+
+function createIsolatedWorktree({ cwd, watcherDir, key, primaryMsgId, spawnImpl }) {
+  const git = (args, runCwd = cwd) => execSyncSafe(spawnImpl, "git", args, runCwd, 15_000);
+
+  const top = git(["-C", cwd, "rev-parse", "--show-toplevel"]);
+  if (top?.error || top?.status !== 0 || !String(top.stdout || "").trim()) {
+    return {
+      ok: false,
+      reason: "not_a_git_repo",
+      error: redactSecretsSingleLine(top?.stderr || top?.error?.message || "", 200),
+    };
+  }
+  const repoRoot = String(top.stdout).trim();
+
+  const headRes = git(["-C", repoRoot, "rev-parse", "HEAD"]);
+  if (headRes?.error || headRes?.status !== 0 || !String(headRes.stdout || "").trim()) {
+    return { ok: false, reason: "git_head_unavailable", error: redactSecretsSingleLine(headRes?.stderr || "", 200) };
+  }
+  const baseHead = String(headRes.stdout).trim();
+
+  const safeMsg = sanitizeId(String(primaryMsgId ?? "msg")) || "msg";
+  const nonce = crypto.randomBytes(3).toString("hex");
+  const worktreesDir = path.join(watcherDir, "worktrees");
+  fs.mkdirSync(worktreesDir, { recursive: true });
+  const wtPath = path.join(worktreesDir, `${key}-${safeMsg}-${nonce}`);
+
+  const addRes = git(["-C", repoRoot, "worktree", "add", "--detach", wtPath, "HEAD"]);
+  if (addRes?.error || addRes?.status !== 0) {
+    return {
+      ok: false,
+      reason: "git_worktree_add_failed",
+      error: redactSecretsSingleLine(addRes?.stderr || addRes?.error?.message || "", 200),
+    };
+  }
+  return { ok: true, repoRoot, baseHead, wtPath };
+}
+
+function cleanupWorktreeIfClean({ repoRoot, baseHead, wtPath, spawnImpl }) {
+  const git = (args) => execSyncSafe(spawnImpl, "git", args, repoRoot, 15_000);
+
+  const statusRes = git(["-C", wtPath, "status", "--porcelain"]);
+  const headRes = git(["-C", wtPath, "rev-parse", "HEAD"]);
+  const isClean =
+    !statusRes?.error &&
+    statusRes?.status === 0 &&
+    String(statusRes.stdout || "").trim() === "" &&
+    !headRes?.error &&
+    headRes?.status === 0 &&
+    String(headRes.stdout || "").trim() === baseHead;
+
+  if (!isClean) return { cleaned: false, preservedReason: "dirty_or_committed" };
+  const rmRes = git(["-C", repoRoot, "worktree", "remove", wtPath]);
+  return {
+    cleaned: !rmRes?.error && rmRes?.status === 0,
+    preservedReason: rmRes?.status === 0 ? null : "remove_failed",
+  };
+}
+
+async function reportDispatchFailure({ config, primaryMsg, run, worktreePath, fetchImpl }) {
+  const isStalled = run?.error?.code === "ETIMEDOUT" || run?.signal === "SIGTERM" || run?.signal === "SIGKILL";
+  const tag = isStalled ? "[STALLED]" : "[FAILED]";
+  const stderrTail = redactSecretsSingleLine(run?.stderr || run?.error?.message || "", 400, { tail: true });
+  const lines = [
+    `## ${tag} Automated Dispatch for #${sanitizeSingleLine(primaryMsg?.id ?? "?", 24)}`,
+    "",
+    `- **Exit status:** ${run?.status ?? "null"}`,
+    `- **Signal:** ${run?.signal ?? "none"}`,
+  ];
+  if (run?.error?.code) {
+    lines.push(`- **Error code:** ${sanitizeSingleLine(run.error.code, 40)}`);
+  }
+  if (worktreePath) {
+    lines.push(`- **Preserved worktree:** \`${sanitizeSingleLine(worktreePath, 240)}\``);
+  }
+  if (stderrTail) {
+    lines.push(`- **Stderr tail (redacted):** ${stderrTail}`);
+  }
+  const bodyMd = lines.join("\n");
+
+  const replyRes = await replyMessage(
+    config,
+    {
+      messageId: Number(primaryMsg?.id),
+      bodyMd,
+      importance: "high",
+      ackRequired: false,
+    },
+    { fetchImpl, timeoutMs: 5_000 },
+  );
+  if (replyRes.ok) {
+    return { delivered: true, method: "reply_message", tag };
+  }
+
+  const from = String(primaryMsg?.from || "").trim();
+  if (from) {
+    const sendRes = await sendMessage(
+      config,
+      {
+        to: [from],
+        subject: `${tag} Dispatch failed for #${sanitizeSingleLine(primaryMsg?.id ?? "?", 24)}`,
+        bodyMd,
+        threadId: primaryMsg?.thread_id ? String(primaryMsg.thread_id) : String(primaryMsg?.id ?? ""),
+        importance: "high",
+        ackRequired: false,
+      },
+      { fetchImpl, timeoutMs: 5_000 },
+    );
+    if (sendRes.ok) {
+      return { delivered: true, method: "send_message", tag };
+    }
+    return { delivered: false, method: "send_message", tag, error: sendRes.error };
+  }
+  return { delivered: false, method: "reply_message", tag, error: replyRes.error };
+}
+
+function checkRateLimit({ prevDispatches, cooldownMs, maxPerHour, now, summaries }) {
+  const lastDispatchTs = prevDispatches.length > 0 ? prevDispatches[prevDispatches.length - 1] : 0;
+  if (cooldownMs > 0 && lastDispatchTs > 0 && now - lastDispatchTs < cooldownMs) {
+    return {
+      limited: true,
+      result: {
+        silent: false,
+        status: "rate_limited",
+        output: {
+          event: "agent_mail_dispatch_skipped",
+          reason: "cooldown",
+          nextAllowedInMs: cooldownMs - (now - lastDispatchTs),
+          pendingIds: summaries.map((m) => m.id),
+        },
+        exitCode: 0,
+      },
+    };
+  }
+  if (prevDispatches.length >= maxPerHour) {
+    return {
+      limited: true,
+      result: {
+        silent: false,
+        status: "rate_limited",
+        output: {
+          event: "agent_mail_dispatch_skipped",
+          reason: "max_per_hour",
+          dispatchesInLastHour: prevDispatches.length,
+          pendingIds: summaries.map((m) => m.id),
+        },
+        exitCode: 0,
+      },
+    };
+  }
+  return { limited: false };
+}
+
+async function emitNotifyResult({ config, fresh, prev, seenList, prevDispatches, statePath, opts, env, deps, now }) {
+  const summaries = fresh.map(summarizeMessage);
+  const nextSeen = normalizeSeenIds([...seenList, ...fresh.map((m) => String(m.id))]);
+  const event = {
+    event: "agent_mail_new",
+    mode: "notify",
+    dryRun: opts.dryRun,
+    agent: config.agent,
+    hubProject: config.hubProject,
+    count: summaries.length,
+    webUrl: config.webUrl || null,
+    messages: summaries,
+  };
+  const webhookUrl = resolveWebhookUrl(opts, env);
+  let webhookFailed = false;
+  if (webhookUrl && !opts.dryRun) {
+    event.webhook = await postWebhookSafe(webhookUrl, event, deps.fetchImpl ?? globalThis.fetch);
+    if (!event.webhook.sent) webhookFailed = true;
+  }
+  if (!opts.dryRun && !webhookFailed) {
+    saveWatcherState(statePath, prev, { seenIds: nextSeen, dispatchHistory: prevDispatches, lastPollTs: now });
+  }
+  return {
+    silent: false,
+    status: webhookFailed ? "webhook_failed" : "notified",
+    output: event,
+    exitCode: webhookFailed ? 1 : 0,
+  };
+}
+
 /**
  * Execute one silent watcher cycle.
  * @param {ReturnType<typeof parseWatcherArgs>} opts
@@ -276,13 +697,14 @@ async function postWebhookSafe(webhookUrl, payload, fetchImpl) {
  */
 export async function runWatcherOnce(opts, env = process.env, deps = {}) {
   const cwd = opts.cwd ? path.resolve(opts.cwd) : process.cwd();
+  const platform = deps.platform ?? process.platform;
   const config = loadAgentMailConfig({
     cwd,
     configPath: opts.configPath || undefined,
     env,
     homeDir: deps.homeDir,
     defaultTimeoutMs: DEFAULT_WATCHER_TIMEOUT_MS,
-    platform: deps.platform,
+    platform,
   });
 
   if (!config.configured) {
@@ -290,9 +712,8 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
   }
 
   const now = typeof deps.nowMs === "function" ? deps.nowMs() : Date.now();
-  const platform = deps.platform ?? process.platform;
   const { watcherDir } = resolveDataDirs(env, { homeDir: deps.homeDir });
-  const key = watcherKey(config, cwd);
+  const key = watcherKey(config, cwd, platform);
   const lockPath = path.join(watcherDir, `watcher-${key}.lock`);
   const statePath = path.join(watcherDir, `watcher-${key}.json`);
   const staleMs = Math.max(LOCK_STALE_MS, (opts.dispatchTimeoutMs || DEFAULT_DISPATCH_TIMEOUT_MS) + 60_000);
@@ -305,7 +726,6 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
   try {
     const stateStatus = readJsonFileStatus(statePath);
     if (stateStatus.status === "error") {
-      // Fail open without clobbering corrupt/locked state
       return { silent: true, status: "state_read_error", exitCode: 0 };
     }
     const prev =
@@ -328,10 +748,10 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
     }
 
     const classified = classifyInbox(inboxRes.messages);
-    const candidates =
-      opts.mode === "dispatch" && !opts.dispatchAll ? classified.highOrUnacked : classified.sessionActionable;
+    const useHighOnly = (opts.mode === "dispatch" || (opts.mode === "herdr" && opts.herdrSubmit)) && !opts.dispatchAll;
+    const candidates = useHighOnly ? classified.highOrUnacked : classified.sessionActionable;
 
-    const fresh = candidates.filter((m) => {
+    let fresh = candidates.filter((m) => {
       const id = String(m?.id ?? "").trim();
       if (!id || seenSet.has(id)) return false;
       const from = String(m?.from || "").trim();
@@ -339,75 +759,163 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
       return true;
     });
 
+    const enforceExecGate = opts.mode === "dispatch" || (opts.mode === "herdr" && opts.herdrSubmit);
+    if (enforceExecGate) {
+      const allowedFrom = opts.allowFrom.length > 0 ? opts.allowFrom : config.dispatchAllowedFrom;
+      const requireTag = opts.requireTag || config.dispatchRequireTag;
+      fresh = applyExecutionGate(fresh, { allowedFrom, requireTag });
+    }
+
     if (fresh.length === 0) {
       return { silent: true, status: "empty", exitCode: 0 };
     }
 
     if (opts.mode === "notify") {
-      const summaries = fresh.map(summarizeMessage);
-      const nextSeen = normalizeSeenIds([...seenList, ...fresh.map((m) => String(m.id))]);
-      const event = {
-        event: "agent_mail_new",
-        mode: "notify",
-        dryRun: opts.dryRun,
-        agent: config.agent,
-        hubProject: config.hubProject,
-        count: summaries.length,
-        webUrl: config.webUrl || null,
-        messages: summaries,
-      };
-      const webhookUrl = resolveWebhookUrl(opts, env);
-      let webhookFailed = false;
-      if (webhookUrl && !opts.dryRun) {
-        event.webhook = await postWebhookSafe(webhookUrl, event, deps.fetchImpl ?? globalThis.fetch);
-        if (!event.webhook.sent) webhookFailed = true;
-      }
-      if (!opts.dryRun && !webhookFailed) {
-        writeFileAtomic(
-          statePath,
-          `${JSON.stringify({ ...prev, seenIds: nextSeen, dispatchHistory: prevDispatches, lastPollTs: now }, null, 2)}\n`,
-        );
-      }
-      return {
-        silent: false,
-        status: webhookFailed ? "webhook_failed" : "notified",
-        output: event,
-        exitCode: webhookFailed ? 1 : 0,
-      };
+      return emitNotifyResult({ config, fresh, prev, seenList, prevDispatches, statePath, opts, env, deps, now });
     }
 
-    // Opt-in `--mode dispatch` with strict cooldown + hourly rate cap
+    const spawnImpl = deps.spawnImpl ?? spawnSync;
     const batch = fresh.slice(0, MAX_DISPATCH_IDS);
     const summaries = batch.map(summarizeMessage);
     const nextSeen = normalizeSeenIds([...seenList, ...batch.map((m) => String(m.id))]);
 
-    const lastDispatchTs = prevDispatches.length > 0 ? prevDispatches[prevDispatches.length - 1] : 0;
-    if (opts.cooldownMs > 0 && lastDispatchTs > 0 && now - lastDispatchTs < opts.cooldownMs) {
+    // Observable supervised mode: `--mode herdr`
+    if (opts.mode === "herdr") {
+      if (opts.herdrSubmit) {
+        const rl = checkRateLimit({
+          prevDispatches,
+          cooldownMs: opts.cooldownMs,
+          maxPerHour: opts.maxPerHour,
+          now,
+          summaries,
+        });
+        if (rl.limited) return rl.result;
+      }
+
+      const target = findHerdrTargetPane({
+        herdrBin: opts.herdrBin,
+        herdrPane: opts.herdrPane,
+        cwd,
+        platform,
+        spawnImpl,
+      });
+
+      if (!target.ok) {
+        if (opts.herdrFallbackNotify) {
+          const fallback = await emitNotifyResult({
+            config,
+            fresh,
+            prev,
+            seenList,
+            prevDispatches,
+            statePath,
+            opts,
+            env,
+            deps,
+            now,
+          });
+          if (fallback.output) fallback.output.herdrFallbackReason = target.reason;
+          return fallback;
+        }
+        // Do NOT consume seenIds when no idle pane was available
+        return {
+          silent: false,
+          status: "herdr_deferred",
+          output: {
+            event: "agent_mail_herdr_deferred",
+            reason: target.reason,
+            agent: config.agent,
+            hubProject: config.hubProject,
+            count: summaries.length,
+            messages: summaries,
+          },
+          exitCode: 0,
+        };
+      }
+
+      const paneId = target.pane.pane_id;
+      const promptText = buildDispatchPrompt(config, fresh);
+      const herdrAction = opts.herdrSubmit ? "submit" : "stage";
+      const herdrArgv = opts.herdrSubmit
+        ? ["agent", "prompt", paneId, promptText]
+        : ["pane", "send-text", paneId, promptText];
+
+      if (opts.dryRun) {
+        return {
+          silent: false,
+          status: "dry_run_herdr",
+          output: {
+            event: "agent_mail_herdr_dry_run",
+            action: herdrAction,
+            paneId,
+            bin: opts.herdrBin,
+            argv: herdrArgv,
+            messages: summaries,
+          },
+          exitCode: 0,
+        };
+      }
+
+      const toastBody = summaries.map((m) => `#${m.id} (${m.from})`).join(", ");
+      const toast = sendHerdrToastSafe({
+        herdrBin: opts.herdrBin,
+        cwd,
+        title: `Agent Mail (${config.agent})`,
+        body: `${summaries.length} new: ${toastBody}`,
+        spawnImpl,
+      });
+
+      const run = execSyncSafe(spawnImpl, opts.herdrBin, herdrArgv, cwd, 15_000);
+      const failed = Boolean(run?.error || run?.status !== 0);
+      if (failed) {
+        // Do NOT mark seenIds if staging/submitting failed so the next tick can retry
+        return {
+          silent: false,
+          status: "herdr_failed",
+          output: {
+            event: "agent_mail_herdr_failed",
+            action: herdrAction,
+            paneId,
+            toastSent: toast.sent,
+            exitStatus: run?.status ?? null,
+            error: redactSecretsSingleLine(run?.stderr || run?.error?.message || "", 240, { tail: true }) || null,
+            messages: summaries,
+          },
+          exitCode: 1,
+        };
+      }
+
+      const nextHistory = opts.herdrSubmit ? [...prevDispatches, now] : prevDispatches;
+      saveWatcherState(statePath, prev, {
+        seenIds: nextSeen,
+        dispatchHistory: nextHistory,
+        lastPollTs: now,
+        ...(opts.herdrSubmit ? { lastDispatchTs: now } : {}),
+      });
+
       return {
         silent: false,
-        status: "rate_limited",
+        status: opts.herdrSubmit ? "herdr_submitted" : "herdr_staged",
         output: {
-          event: "agent_mail_dispatch_skipped",
-          reason: "cooldown",
-          nextAllowedInMs: opts.cooldownMs - (now - lastDispatchTs),
-          pendingIds: summaries.map((m) => m.id),
+          event: opts.herdrSubmit ? "agent_mail_herdr_submitted" : "agent_mail_herdr_staged",
+          action: herdrAction,
+          paneId,
+          toastSent: toast.sent,
+          messages: summaries,
         },
         exitCode: 0,
       };
     }
-    if (prevDispatches.length >= opts.maxPerHour) {
-      return {
-        silent: false,
-        status: "rate_limited",
-        output: {
-          event: "agent_mail_dispatch_skipped",
-          reason: "max_per_hour",
-          dispatchesInLastHour: prevDispatches.length,
-          pendingIds: summaries.map((m) => m.id),
-        },
-        exitCode: 0,
-      };
-    }
+
+    // Opt-in headless `--mode dispatch`
+    const rl = checkRateLimit({
+      prevDispatches,
+      cooldownMs: opts.cooldownMs,
+      maxPerHour: opts.maxPerHour,
+      now,
+      summaries,
+    });
+    if (rl.limited) return rl.result;
 
     if (platform === "win32" && WIN_CMD_SHIM_RE.test(opts.agyBin)) {
       return {
@@ -424,7 +932,10 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
       };
     }
 
-    const argv = buildDispatchArgv(config, fresh);
+    const argv = buildDispatchArgv(config, fresh, {
+      agyMode: opts.agyMode,
+      printTimeout: opts.printTimeout,
+    });
     if (opts.dryRun) {
       return {
         silent: false,
@@ -433,6 +944,7 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
           event: "agent_mail_dispatch_dry_run",
           bin: opts.agyBin,
           cwd,
+          worktree: opts.worktree,
           argv,
           messages: summaries,
         },
@@ -440,36 +952,89 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
       };
     }
 
+    let execCwd = cwd;
+    let wtInfo = null;
+    if (opts.worktree) {
+      const wt = createIsolatedWorktree({
+        cwd,
+        watcherDir,
+        key,
+        primaryMsgId: batch[0]?.id,
+        spawnImpl,
+      });
+      if (!wt.ok) {
+        return {
+          silent: false,
+          status: "dispatch_failed",
+          output: {
+            event: "agent_mail_dispatch_failed",
+            reason: wt.reason,
+            error: wt.error || null,
+            messages: summaries,
+          },
+          exitCode: 1,
+        };
+      }
+      wtInfo = wt;
+      execCwd = wt.wtPath;
+    }
+
     // Persist dispatched IDs & dispatch history BEFORE invoking child process so crashes cannot loop
     const nextHistory = [...prevDispatches, now];
-    writeFileAtomic(
-      statePath,
-      `${JSON.stringify({ ...prev, seenIds: nextSeen, dispatchHistory: nextHistory, lastPollTs: now, lastDispatchTs: now }, null, 2)}\n`,
-    );
-
-    const spawnImpl = deps.spawnImpl ?? spawnSync;
-    const run = spawnImpl(opts.agyBin, argv, {
-      cwd,
-      shell: false,
-      encoding: "utf8",
-      timeout: opts.dispatchTimeoutMs,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
+    saveWatcherState(statePath, prev, {
+      seenIds: nextSeen,
+      dispatchHistory: nextHistory,
+      lastPollTs: now,
+      lastDispatchTs: now,
     });
 
-    const failed = Boolean(run.error || run.status !== 0);
+    const run = execSyncSafe(spawnImpl, opts.agyBin, argv, execCwd, opts.dispatchTimeoutMs);
+
+    const failed = Boolean(run.error || run.status !== 0 || run.signal);
+    let worktreeCleaned = null;
+    if (wtInfo) {
+      if (failed) {
+        worktreeCleaned = false;
+      } else {
+        const cleanRes = cleanupWorktreeIfClean({
+          repoRoot: wtInfo.repoRoot,
+          baseHead: wtInfo.baseHead,
+          wtPath: wtInfo.wtPath,
+          spawnImpl,
+        });
+        worktreeCleaned = cleanRes.cleaned;
+      }
+    }
+
+    const output = {
+      event: failed ? "agent_mail_dispatch_failed" : "agent_mail_dispatched",
+      bin: opts.agyBin,
+      cwd: execCwd,
+      exitStatus: run.status ?? null,
+      signal: run.signal ?? null,
+      error: run.error ? redactSecretsSingleLine(run.error.message || run.error, 240, { tail: true }) : null,
+      ...(wtInfo ? { worktreePath: wtInfo.wtPath, worktreeCleaned } : {}),
+      messages: summaries,
+    };
+
+    if (failed) {
+      output.failureReply = await reportDispatchFailure({
+        config,
+        primaryMsg: batch[0],
+        run,
+        worktreePath: wtInfo?.wtPath || "",
+        fetchImpl: deps.fetchImpl,
+      });
+      const webhookUrl = resolveWebhookUrl(opts, env);
+      if (webhookUrl) {
+        output.webhook = await postWebhookSafe(webhookUrl, output, deps.fetchImpl ?? globalThis.fetch);
+      }
+    }
+
     return {
       silent: false,
       status: failed ? "dispatch_failed" : "dispatched",
-      output: {
-        event: failed ? "agent_mail_dispatch_failed" : "agent_mail_dispatched",
-        bin: opts.agyBin,
-        cwd,
-        exitStatus: run.status ?? null,
-        signal: run.signal ?? null,
-        error: run.error ? String(run.error.message || run.error) : null,
-        messages: summaries,
-      },
+      output,
       exitCode: failed ? 1 : 0,
     };
   } finally {
@@ -483,18 +1048,28 @@ function printHelp() {
       "Usage: node scripts/mail-watcher.mjs [options]",
       "",
       "Options:",
-      "  --cwd <dir>                 Workspace directory for .agents/agent-mail.json",
-      "  --config <file>             Explicit agent-mail.json config path",
-      "  --mode <notify|dispatch>    notify (default, zero LLM) or opt-in dispatch",
-      "  --webhook-env <ENV_VAR>     Env var holding optional HTTP(S) webhook URL",
-      "  --agy-bin <bin>             Executable for --mode dispatch (default: agy)",
-      "  --dispatch-all              In dispatch mode, include normal-importance unread",
-      "  --cooldown-ms <ms>          Minimum ms between dispatches (default: 300000)",
-      "  --max-per-hour <n>          Maximum dispatches per hour (default: 6)",
-      "  --dispatch-timeout-ms <ms>  Subprocess timeout for dispatch (default: 180000)",
-      "  --limit <n>                 Max messages to inspect per poll (default: 20)",
-      "  --dry-run                   Preview notify/dispatch without mutating state",
-      "  -h, --help                  Show this help",
+      "  --cwd <dir>                    Workspace directory for config/worktree lookup",
+      "  --config <file>                Explicit agent-mail.json config path",
+      "  --mode <notify|herdr|dispatch> notify (default), herdr (supervised), or dispatch",
+      "  --herdr-bin <bin>              Herdr CLI binary (default: herdr)",
+      "  --herdr-pane <paneId>          Explicit Herdr pane ID (e.g. w1:p1)",
+      "  --herdr-stage                  In herdr mode, stage prompt without submitting (default)",
+      "  --herdr-submit                 In herdr mode, submit via herdr agent prompt",
+      "  --herdr-fallback-notify        In herdr mode, fall back to notify if no idle pane",
+      "  --webhook-env <ENV_VAR>        Env var holding optional HTTP(S) webhook URL",
+      "  --agy-bin <bin>                Executable for --mode dispatch (default: agy)",
+      "  --agy-mode <mode>              Pass --mode <accept-edits|auto|plan> to agy",
+      "  --print-timeout <duration>     Pass --print-timeout <duration> (e.g. 45m) to agy",
+      "  --worktree                     Run dispatch inside an isolated detached git worktree",
+      "  --allow-from <a,b>             Only trigger herdr-submit/dispatch from listed senders",
+      "  --require-tag <tag>            Require subject/first-line tag (e.g. [GO])",
+      "  --dispatch-all                 Include normal-importance unread messages",
+      "  --cooldown-ms <ms>             Minimum ms between runs (default: 300000)",
+      "  --max-per-hour <n>             Maximum runs per hour (default: 6)",
+      "  --dispatch-timeout-ms <ms>     Subprocess timeout up to 2700000 / 45m (default: 180000)",
+      "  --limit <n>                    Max messages to inspect per poll (default: 20)",
+      "  --dry-run                      Preview action without mutating state",
+      "  -h, --help                     Show this help",
       "",
     ].join("\n"),
   );

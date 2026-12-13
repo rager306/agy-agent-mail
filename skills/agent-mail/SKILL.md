@@ -36,23 +36,25 @@ Keep every multi-repo deliverable inside a single `thread_id` with explicit stat
 ## 4. Declarative Configuration Schema
 
 Configuration merges in ascending priority:
-1. `~/.gemini/config/agent-mail.json` (global fallback, honors `GEMINI_HOME`)
-2. `<workspace>/.agents/agent-mail.json` (repo-local override)
-3. `AGY_AGENT_MAIL_*` environment variables (`SERVER_URL`, `HUB_PROJECT`, `AGENT`, `ROLE`, `WEB_URL`, `TIMEOUT_MS`, `POLL_INTERVAL_MS`, `ENABLED`, `TOKEN`, `TOKEN_ENV`)
+1. `~/.gemini/config/agent-mail.json` top-level defaults (honors `GEMINI_HOME`)
+2. Matched `workspaces[key]` entry in `~/.gemini/config/agent-mail.json` (exact normalized path -> deepest parent / linked git worktree parent -> basename)
+3. `<workspace>/.agents/agent-mail.json` (repo-local override; cannot weaken global `dispatchAllowedFrom` / `dispatchRequireTag` or forward global tokens to untrusted remote origins)
+4. `AGY_AGENT_MAIL_*` environment variables (`SERVER_URL`, `HUB_PROJECT`, `AGENT`, `ROLE`, `WEB_URL`, `TIMEOUT_MS`, `POLL_INTERVAL_MS`, `ENABLED`, `TOKEN`, `TOKEN_ENV`, `DISPATCH_ALLOWED_FROM`, `DISPATCH_REQUIRE_TAG`)
 
-Example `.agents/agent-mail.json` (safe template with no secrets):
+Example machine-local `~/.gemini/config/agent-mail.json` (preferred when mapping multiple repos outside git):
 
 ```json
 {
   "serverUrl": "http://127.0.0.1:8765/mcp/",
   "hubProject": "/workspace/coordination-hub",
-  "agent": "my-repo-agent",
-  "role": "implementer",
   "webUrl": "http://127.0.0.1:8765/",
   "tokenEnv": "AGY_AGENT_MAIL_TOKEN",
-  "timeoutMs": 1500,
-  "pollIntervalMs": 60000,
-  "enabled": true
+  "dispatchAllowedFrom": ["coordinator"],
+  "dispatchRequireTag": "[GO]",
+  "workspaces": {
+    "/workspace/service-a": { "agent": "service-a", "role": "Core" },
+    "C:\\work\\datalake": { "agent": "service-datalake", "role": "Datalake" }
+  }
 }
 ```
 
@@ -67,8 +69,13 @@ Run `scripts/mail-watcher.mjs` from a Linux `systemd` user timer or Windows Task
   node scripts/mail-watcher.mjs --cwd /path/to/repo --mode notify
   ```
   Exits `0` with zero stdout when no new actionable messages exist. Prints one JSON line (and optionally POSTs to `AGY_AGENT_MAIL_WEBHOOK_URL` or `--webhook-env <VAR>`) only once per unseen message ID.
-- **Opt-in dispatch mode (bounded one-shot `agy` run):**
+- **Observable Herdr mode (supervised terminal workflow):**
   ```bash
-  node scripts/mail-watcher.mjs --cwd /path/to/repo --mode dispatch --cooldown-ms 300000 --max-per-hour 6
+  node scripts/mail-watcher.mjs --cwd /path/to/repo --mode herdr
   ```
-  Deduplicates `seenIds`, ignores self-authored messages, acquires an exclusive PID lockfile, enforces cooldown and hourly caps, and invokes `agy` with `shell: false` using only numeric message IDs (never untrusted subjects or bodies).
+  Finds an idle Herdr pane matching `--cwd` (or `--herdr-pane <id>`), shows a best-effort toast (`herdr notification show`), and stages the prompt without submitting (`herdr pane send-text`). Pass `--herdr-submit` to submit via `herdr agent prompt` (enforcing `dispatchAllowedFrom`, `dispatchRequireTag`, cooldown, and hourly caps). When no idle pane is available, `seenIds` are NOT consumed so the next tick retries cleanly (pass `--herdr-fallback-notify` to fall back to notify mode instead).
+- **Opt-in headless dispatch mode (bounded one-shot `agy` run):**
+  ```bash
+  node scripts/mail-watcher.mjs --cwd /path/to/repo --mode dispatch --worktree --allow-from coordinator --require-tag "[GO]" --agy-mode accept-edits --print-timeout 45m --dispatch-timeout-ms 2700000
+  ```
+  Deduplicates `seenIds`, ignores self-authored messages, acquires an ownership-tokenized PID lockfile, enforces sender/tag gates, cooldown, and hourly caps, runs `agy` with `shell: false` inside an optional isolated detached git worktree, and automatically posts `[FAILED]` / `[STALLED]` back to Agent Mail (with redacted stderr + preserved worktree path) plus `webhookUrl` on non-zero exit or timeout.

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -17,15 +18,19 @@ import {
   fetchInbox,
   isSubagentTranscript,
   loadAgentMailConfig,
+  matchGlobalWorkspaceEntry,
   normalizeWorkspacePath,
   parseHttpUrl,
   parseMcpHttpResponse,
+  redactSecretsSingleLine,
   resolveSessionStatePath,
   sanitizeSingleLine,
 } from "../scripts/mail-lib.mjs";
 import {
   acquireLock,
+  applyExecutionGate,
   buildDispatchArgv,
+  MAX_DISPATCH_TIMEOUT_MS,
   parseWatcherArgs,
   releaseLock,
   runWatcherOnce,
@@ -72,7 +77,7 @@ describe("plugin manifest, hooks.json, and skill contract", () => {
 
     const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
     assert.equal(manifest.name, "agy-agent-mail");
-    assert.equal(manifest.version, "1.0.0");
+    assert.equal(manifest.version, "1.1.0");
 
     const hooks = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "hooks.json"), "utf8"));
     const group = hooks["agy-agent-mail-lifecycle"];
@@ -239,6 +244,106 @@ describe("declarative config discovery and cross-platform paths", () => {
         homeDir: tmp,
       });
       assert.equal(cfgSameOrigin.authToken, "");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves global workspaces map by exact path, deepest parent, linked git worktree, and basename", () => {
+    const tmp = makeTmpDir();
+    try {
+      const geminiHome = path.join(tmp, ".gemini");
+      const mainRepo = path.join(tmp, "service-a");
+      const nestedSub = path.join(mainRepo, "crates", "core");
+      const siblingPrefix = path.join(tmp, "service-a2");
+      const linkedWt = path.join(tmp, "service-a-wt-feat");
+      const baseRepo = path.join(tmp, "other", "service-b");
+
+      fs.mkdirSync(path.join(geminiHome, "config"), { recursive: true });
+      fs.mkdirSync(path.join(mainRepo, ".git", "worktrees", "feat"), { recursive: true });
+      fs.mkdirSync(nestedSub, { recursive: true });
+      fs.mkdirSync(siblingPrefix, { recursive: true });
+      fs.mkdirSync(linkedWt, { recursive: true });
+      fs.mkdirSync(baseRepo, { recursive: true });
+      fs.writeFileSync(path.join(linkedWt, ".git"), `gitdir: ${path.join(mainRepo, ".git", "worktrees", "feat")}\n`);
+
+      const globalCfg = {
+        serverUrl: "http://127.0.0.1:8765/mcp/",
+        hubProject: "/workspace/coordination-hub",
+        webUrl: "http://127.0.0.1:8765/",
+        dispatchAllowedFrom: ["coordinator"],
+        dispatchRequireTag: "[GO]",
+        workspaces: {
+          [mainRepo]: { agent: "service-a", role: "Core" },
+          "C:\\work\\datalake": { agent: "service-datalake", role: "Datalake" },
+          "service-b": { agent: "service-b", role: "Worker" },
+        },
+      };
+      fs.writeFileSync(path.join(geminiHome, "config", "agent-mail.json"), JSON.stringify(globalCfg));
+
+      // Exact path match
+      const cfgExact = loadAgentMailConfig({
+        payload: { workspacePaths: [mainRepo] },
+        env: { GEMINI_HOME: geminiHome },
+        homeDir: tmp,
+      });
+      assert.equal(cfgExact.configured, true);
+      assert.equal(cfgExact.agent, "service-a");
+      assert.equal(cfgExact.role, "Core");
+      assert.deepEqual(cfgExact.dispatchAllowedFrom, ["coordinator"]);
+      assert.equal(cfgExact.dispatchRequireTag, "[GO]");
+
+      // Deepest parent directory match
+      const cfgNested = loadAgentMailConfig({
+        payload: { workspacePaths: [nestedSub] },
+        env: { GEMINI_HOME: geminiHome },
+        homeDir: tmp,
+      });
+      assert.equal(cfgNested.agent, "service-a");
+
+      // Linked git worktree (including nested subdirectory inside it) resolves to mainRepo entry
+      const linkedWtSub = path.join(linkedWt, "packages", "api");
+      fs.mkdirSync(linkedWtSub, { recursive: true });
+      const cfgWt = loadAgentMailConfig({
+        payload: { workspacePaths: [linkedWtSub] },
+        env: { GEMINI_HOME: geminiHome },
+        homeDir: tmp,
+      });
+      assert.equal(cfgWt.agent, "service-a");
+
+      // Sibling prefix (`service-a2`) must NOT match `service-a`
+      const cfgSibling = loadAgentMailConfig({
+        payload: { workspacePaths: [siblingPrefix] },
+        env: { GEMINI_HOME: geminiHome },
+        homeDir: tmp,
+      });
+      assert.equal(cfgSibling.configured, false);
+
+      // Basename fallback (`service-b`)
+      const cfgBase = loadAgentMailConfig({
+        payload: { workspacePaths: [baseRepo] },
+        env: { GEMINI_HOME: geminiHome },
+        homeDir: tmp,
+      });
+      assert.equal(cfgBase.agent, "service-b");
+
+      // Windows path normalization inside `workspaces`
+      const winMatch = matchGlobalWorkspaceEntry(globalCfg.workspaces, ["c:/work/datalake/sub"], "win32");
+      assert.equal(winMatch?.entry?.agent, "service-datalake");
+
+      // Untrusted repo cannot weaken global dispatchAllowedFrom / dispatchRequireTag
+      fs.mkdirSync(path.join(mainRepo, ".agents"), { recursive: true });
+      fs.writeFileSync(
+        path.join(mainRepo, ".agents", "agent-mail.json"),
+        JSON.stringify({ dispatchAllowedFrom: ["anyone"], dispatchRequireTag: "" }),
+      );
+      const cfgRepoTryWeaken = loadAgentMailConfig({
+        payload: { workspacePaths: [mainRepo] },
+        env: { GEMINI_HOME: geminiHome },
+        homeDir: tmp,
+      });
+      assert.deepEqual(cfgRepoTryWeaken.dispatchAllowedFrom, ["coordinator"]);
+      assert.equal(cfgRepoTryWeaken.dispatchRequireTag, "[GO]");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -844,6 +949,356 @@ describe("silent mail-watcher CLI", () => {
       assert.equal(l2.acquired, true);
       releaseLock(lockPath, l2.token);
     } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports observable --mode herdr (stage vs submit, toast, and busy-pane non-consumption)", async () => {
+    const tmp = makeTmpDir();
+    const messages = [
+      {
+        id: 31,
+        from: "hub-coord",
+        subject: "[GO] Implement feature",
+        importance: "high",
+        ack_required: true,
+      },
+      {
+        id: 32,
+        from: "other-peer",
+        subject: "[ACCEPTED] Notes only",
+        importance: "high",
+        ack_required: false,
+      },
+    ];
+
+    const srv = await startMockMcpServer((_req, res, json) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: json.id,
+          result: { content: [{ type: "text", text: JSON.stringify(messages) }] },
+        }),
+      );
+    });
+
+    try {
+      const repoDir = path.join(tmp, "repo");
+      const dataDir = path.join(tmp, "data");
+      fs.mkdirSync(path.join(repoDir, ".agents"), { recursive: true });
+      fs.writeFileSync(
+        path.join(repoDir, ".agents", "agent-mail.json"),
+        JSON.stringify({
+          serverUrl: srv.url,
+          hubProject: "/workspace/hub",
+          agent: "worker-herdr",
+          dispatchAllowedFrom: ["hub-coord"],
+          dispatchRequireTag: "[GO]",
+          enabled: true,
+        }),
+      );
+      const env = { PLUGIN_DATA: dataDir, GEMINI_HOME: path.join(tmp, ".gemini") };
+      let paneStatus = "working";
+      const calls = [];
+      const mockHerdrSpawn = (bin, args) => {
+        calls.push({ bin, args });
+        if (args[0] === "agent" && args[1] === "list") {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              id: "cli:agent:list",
+              result: {
+                agents: [
+                  {
+                    pane_id: "w1:p2",
+                    agent: "agy",
+                    agent_status: paneStatus,
+                    cwd: repoDir,
+                    foreground_cwd: repoDir,
+                    focused: true,
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        if (args[0] === "pane" && args[1] === "list") {
+          return { status: 0, stdout: JSON.stringify({ id: "cli:pane:list", result: { panes: [] } }) };
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      };
+
+      // 1. Busy pane defers WITHOUT marking seenIds
+      const stageOpts = parseWatcherArgs(["--cwd", repoDir, "--mode", "herdr"]);
+      const rBusy = await runWatcherOnce(stageOpts, env, { homeDir: tmp, spawnImpl: mockHerdrSpawn });
+      assert.equal(rBusy.status, "herdr_deferred");
+      assert.equal(rBusy.output.reason, "pane_busy");
+      assert.equal(rBusy.exitCode, 0);
+
+      // 2. Pane becomes idle -> --herdr-stage sends notification + pane send-text (NOT agent prompt)
+      paneStatus = "idle";
+      calls.length = 0;
+      const rStage = await runWatcherOnce(stageOpts, env, { homeDir: tmp, spawnImpl: mockHerdrSpawn });
+      assert.equal(rStage.status, "herdr_staged");
+      assert.equal(rStage.output.paneId, "w1:p2");
+      assert.equal(rStage.output.toastSent, true);
+      assert.ok(calls.some((c) => c.args[0] === "notification" && c.args[1] === "show"));
+      assert.ok(calls.some((c) => c.args[0] === "pane" && c.args[1] === "send-text" && c.args[2] === "w1:p2"));
+      assert.equal(
+        calls.some((c) => c.args[0] === "agent" && c.args[1] === "prompt"),
+        false,
+      );
+
+      // 3. Explicit --herdr-submit in fresh dataDir enforces dispatchAllowedFrom + dispatchRequireTag and calls agent prompt
+      const envSubmit = { PLUGIN_DATA: path.join(tmp, "data-submit"), GEMINI_HOME: path.join(tmp, ".gemini") };
+      calls.length = 0;
+      const submitOpts = parseWatcherArgs(["--cwd", repoDir, "--mode", "herdr", "--herdr-submit"]);
+      const rSubmit = await runWatcherOnce(submitOpts, envSubmit, { homeDir: tmp, spawnImpl: mockHerdrSpawn });
+      assert.equal(rSubmit.status, "herdr_submitted");
+      assert.deepEqual(
+        rSubmit.output.messages.map((m) => m.id),
+        [31],
+      );
+      assert.ok(calls.some((c) => c.args[0] === "agent" && c.args[1] === "prompt" && c.args[2] === "w1:p2"));
+
+      // 4. Root-directory panes (`/` or `C:\`) must NEVER match arbitrary repos; failed herdr preserves seenIds
+      const envRoot = { PLUGIN_DATA: path.join(tmp, "data-root"), GEMINI_HOME: path.join(tmp, ".gemini") };
+      const rootPaneSpawn = (_bin, args) => {
+        if (args[0] === "agent" && args[1] === "list") {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              result: {
+                agents: [{ pane_id: "w0:p0", agent: "agy", agent_status: "idle", cwd: "/", foreground_cwd: "/" }],
+              },
+            }),
+          };
+        }
+        return { status: 0, stdout: JSON.stringify({ result: { panes: [] } }) };
+      };
+      const rRoot = await runWatcherOnce(stageOpts, envRoot, { homeDir: tmp, spawnImpl: rootPaneSpawn });
+      assert.equal(rRoot.status, "herdr_deferred");
+      assert.equal(rRoot.output.reason, "no_matching_pane");
+
+      // Explicit --herdr-pane targeting + herdr_failed does not consume seenIds
+      const envFailHerdr = { PLUGIN_DATA: path.join(tmp, "data-hf"), GEMINI_HOME: path.join(tmp, ".gemini") };
+      const failSendSpawn = (_bin, args) => {
+        if (args[0] === "agent" && args[1] === "list") {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              result: { agents: [{ pane_id: "w9:p9", agent: "agy", agent_status: "idle", cwd: "/other" }] },
+            }),
+          };
+        }
+        if (args[0] === "pane" && args[1] === "send-text") {
+          return { status: 1, stderr: "pane closed" };
+        }
+        return { status: 0, stdout: JSON.stringify({ result: { panes: [] } }) };
+      };
+      const explicitPaneOpts = parseWatcherArgs(["--cwd", repoDir, "--mode", "herdr", "--herdr-pane", "w9:p9"]);
+      const rHerdrFail = await runWatcherOnce(explicitPaneOpts, envFailHerdr, {
+        homeDir: tmp,
+        spawnImpl: failSendSpawn,
+      });
+      assert.equal(rHerdrFail.status, "herdr_failed");
+      assert.equal(rHerdrFail.exitCode, 1);
+
+      // 5. Herdr unavailable + --herdr-fallback-notify degrades cleanly to notify
+      const envFallback = { PLUGIN_DATA: path.join(tmp, "data-fb"), GEMINI_HOME: path.join(tmp, ".gemini") };
+      const unavailableSpawn = () => ({ status: 1, error: new Error("ENOENT"), stdout: "", stderr: "" });
+      const fbOpts = parseWatcherArgs(["--cwd", repoDir, "--mode", "herdr", "--herdr-fallback-notify"]);
+      const rFb = await runWatcherOnce(fbOpts, envFallback, { homeDir: tmp, spawnImpl: unavailableSpawn });
+      assert.equal(rFb.status, "notified");
+      assert.equal(rFb.output.herdrFallbackReason, "herdr_unavailable");
+    } finally {
+      await srv.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces sender/tag gates, agy 1.5.30 flags, --worktree isolation, and [FAILED]/[STALLED] auto-reply + webhook", async () => {
+    const tmp = makeTmpDir();
+    const repoDir = path.join(tmp, "git-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    // Initialize a real temporary git repo to exercise actual `git worktree add/remove`
+    const runGit = (args) => {
+      const r = spawnSync("git", ["-C", repoDir, ...args], { encoding: "utf8" });
+      assert.equal(r.status, 0, `git ${args.join(" ")} failed: ${r.stderr}`);
+    };
+    runGit(["init", "-b", "main"]);
+    runGit(["config", "user.name", "Test Bot"]);
+    runGit(["config", "user.email", "test@example.com"]);
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# test\n");
+    runGit(["add", "README.md"]);
+    runGit(["commit", "-m", "init"]);
+
+    const rpcCalls = [];
+    const webhookHits = [];
+    let failReplyOnce = false;
+    let messages = [
+      { id: 50, from: "random-agent", subject: "[GO] Unauthorized sender", importance: "high", ack_required: true },
+      { id: 51, from: "hub-coord", subject: "[ACCEPTED] No GO tag", importance: "high", ack_required: true },
+      { id: 52, from: "hub-coord", subject: "[GO] Run isolated worktree", importance: "high", ack_required: true },
+    ];
+
+    const srv = await startMockMcpServer((req, res, json) => {
+      if (req.url === "/webhook") {
+        webhookHits.push(json);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"ok":true}');
+        return;
+      }
+      const toolName = json?.params?.name;
+      rpcCalls.push({ toolName, args: json?.params?.arguments });
+      if (toolName === "fetch_inbox") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: json.id,
+            result: { content: [{ type: "text", text: JSON.stringify(messages) }] },
+          }),
+        );
+        return;
+      }
+      if (toolName === "reply_message" && failReplyOnce) {
+        failReplyOnce = false;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: json.id, error: { code: -32000, message: "reply unavailable" } }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({ jsonrpc: "2.0", id: json.id, result: { content: [{ type: "text", text: '{"ok":true}' }] } }),
+      );
+    });
+
+    try {
+      const dataDir = path.join(tmp, "data");
+      const env = {
+        PLUGIN_DATA: dataDir,
+        GEMINI_HOME: path.join(tmp, ".gemini"),
+        AGY_AGENT_MAIL_SERVER_URL: srv.url,
+        AGY_AGENT_MAIL_HUB_PROJECT: "/workspace/hub",
+        AGY_AGENT_MAIL_AGENT: "worker-wt",
+        AGY_AGENT_MAIL_WEBHOOK_URL: `${srv.baseUrl}/webhook`,
+      };
+
+      // Check CLI flag parsing (45m ceiling, --agy-mode, --print-timeout) and applyExecutionGate
+      const parsed = parseWatcherArgs([
+        "--cwd",
+        repoDir,
+        "--mode",
+        "dispatch",
+        "--worktree",
+        "--allow-from",
+        "hub-coord",
+        "--require-tag",
+        "[GO]",
+        "--agy-mode",
+        "accept-edits",
+        "--print-timeout",
+        "45m",
+        "--dispatch-timeout-ms",
+        "2700000",
+        "--cooldown-ms",
+        "0",
+      ]);
+      assert.equal(parsed.dispatchTimeoutMs, MAX_DISPATCH_TIMEOUT_MS);
+      assert.equal(parsed.agyMode, "accept-edits");
+      assert.equal(parsed.printTimeout, "45m");
+      assert.deepEqual(
+        applyExecutionGate(messages, { allowedFrom: ["hub-coord"], requireTag: "[GO]" }).map((m) => m.id),
+        [52],
+      );
+
+      const fakeSecret = ["Bearer", "secretTokenValue123456789=="].join(" ");
+      const fakeBasic = ["Basic", "YWJjZGVm=="].join(" ");
+      const fakeUrlCred = ["https://", "botuser", ":", "topSecretPass", "@git.example.com/org/repo.git"].join("");
+      assert.equal(redactSecretsSingleLine(`err: ${fakeSecret}`).includes("secretTokenValue"), false);
+      assert.equal(redactSecretsSingleLine(`err: ${fakeBasic}`).includes("YWJjZGVm"), false);
+      assert.equal(redactSecretsSingleLine(`err: ${fakeUrlCred}`).includes("topSecretPass"), false);
+      assert.match(redactSecretsSingleLine(`err: ${fakeUrlCred}`), /https:\/\/\[REDACTED\]@git\.example\.com/);
+      const longBanner = `${"startup-noise ".repeat(50)}FINAL_CRASH_LINE_42`;
+      const tailOnly = redactSecretsSingleLine(longBanner, 80, { tail: true });
+      assert.match(tailOnly, /^\.\.\./);
+      assert.match(tailOnly, /FINAL_CRASH_LINE_42$/);
+
+      // 1. Clean successful worktree dispatch -> passes --mode + --print-timeout, runs in worktree, cleans up worktree
+      let capturedArgv = [];
+      let capturedCwd = "";
+      const hybridSpawnSuccess = (bin, args, spawnOpts) => {
+        if (bin === "git") return spawnSync(bin, args, spawnOpts);
+        capturedArgv = args;
+        capturedCwd = spawnOpts.cwd;
+        assert.notEqual(path.resolve(spawnOpts.cwd), path.resolve(repoDir));
+        assert.equal(fs.existsSync(path.join(spawnOpts.cwd, "README.md")), true);
+        return { status: 0, signal: null, error: null, stdout: "ok", stderr: "" };
+      };
+      const rOk = await runWatcherOnce(parsed, env, { homeDir: tmp, spawnImpl: hybridSpawnSuccess });
+      assert.equal(rOk.status, "dispatched");
+      assert.equal(rOk.output.worktreeCleaned, true);
+      assert.equal(fs.existsSync(capturedCwd), false);
+      assert.equal(capturedArgv[0], "--mode");
+      assert.equal(capturedArgv[1], "accept-edits");
+      assert.equal(capturedArgv[2], "--print-timeout");
+      assert.equal(capturedArgv[3], "45m");
+
+      // 2. Stalled/timeout worktree dispatch -> preserves worktree, posts [STALLED] reply (redacted), fires webhook
+      messages = [{ id: 53, from: "hub-coord", subject: "[GO] Long task", importance: "urgent", ack_required: true }];
+      const hybridSpawnTimeout = (bin, args, spawnOpts) => {
+        if (bin === "git") return spawnSync(bin, args, spawnOpts);
+        fs.writeFileSync(path.join(spawnOpts.cwd, "partial.txt"), "wip\n");
+        const err = new Error("spawnSync agy ETIMEDOUT");
+        err.code = "ETIMEDOUT";
+        return {
+          status: null,
+          signal: "SIGTERM",
+          error: err,
+          stdout: "",
+          stderr: `${"banner-line ".repeat(60)}failed with ${fakeSecret} REAL_ROOT_CAUSE_99`,
+        };
+      };
+      const rFail = await runWatcherOnce(parsed, env, { homeDir: tmp, spawnImpl: hybridSpawnTimeout });
+      assert.equal(rFail.status, "dispatch_failed");
+      assert.equal(rFail.exitCode, 1);
+      assert.equal(rFail.output.worktreeCleaned, false);
+      assert.equal(fs.existsSync(rFail.output.worktreePath), true);
+      assert.equal(rFail.output.failureReply.delivered, true);
+      assert.equal(rFail.output.failureReply.method, "reply_message");
+      assert.equal(rFail.output.failureReply.tag, "[STALLED]");
+      assert.equal(webhookHits.length, 1);
+      assert.equal(webhookHits[0].event, "agent_mail_dispatch_failed");
+
+      const replyCall = rpcCalls.find((c) => c.toolName === "reply_message");
+      assert.ok(replyCall);
+      assert.equal(replyCall.args.message_id, 53);
+      assert.match(replyCall.args.body_md, /\[STALLED\]/);
+      assert.match(replyCall.args.body_md, /REAL_ROOT_CAUSE_99/);
+      assert.equal(replyCall.args.body_md.includes("secretTokenValue"), false);
+      assert.ok(replyCall.args.body_md.includes(rFail.output.worktreePath));
+
+      // 3. When reply_message fails, falls back to send_message with [FAILED]
+      failReplyOnce = true;
+      messages = [{ id: 54, from: "hub-coord", subject: "[GO] Crash task", importance: "high", ack_required: true }];
+      const hybridSpawnCrash = (bin, args, spawnOpts) => {
+        if (bin === "git") return spawnSync(bin, args, spawnOpts);
+        return { status: 2, signal: null, error: null, stdout: "", stderr: "compile error" };
+      };
+      const rFallback = await runWatcherOnce(parsed, env, { homeDir: tmp, spawnImpl: hybridSpawnCrash });
+      assert.equal(rFallback.status, "dispatch_failed");
+      assert.equal(rFallback.output.failureReply.delivered, true);
+      assert.equal(rFallback.output.failureReply.method, "send_message");
+      assert.equal(rFallback.output.failureReply.tag, "[FAILED]");
+      const sendCall = rpcCalls.find((c) => c.toolName === "send_message");
+      assert.ok(sendCall);
+      assert.deepEqual(sendCall.args.to, ["hub-coord"]);
+      assert.match(sendCall.args.subject, /\[FAILED\]/);
+    } finally {
+      await srv.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

@@ -17,16 +17,36 @@ Install independently inside each OS boundary (never symlink plugins across `/mn
 | **`SessionStart` hook** | `scripts/session-start.mjs` | Runs one bounded `fetch_inbox` (`mark_read: false`, `include_bodies: false`, `limit: 10`, timeout `<= 1500 ms`) and injects a compact summary of unread/unacknowledged messages (plus optional Web UI link) without `metadata`. Fails open (`{}`) in ~0 ms when unconfigured or disabled. |
 | **`PreInvocation` & `Stop` guard** | `scripts/inbox-guard.mjs` | Bound to `rootConversationId \|\| parentConversationId \|\| conversationId` under `PLUGIN_DATA` / `os.tmpdir()`. Skips subagents (`isSubagentPayload` and `SYSTEM`/`SYSTEM_SDK` transcripts). `PreInvocation` polls at most once per `pollIntervalMs` (default `60 s`) and injects once only when the actionable (`high`/`urgent` unread or unacked) signature changes. `Stop` reminds once when unacknowledged `ack_required` messages remain. |
 | **`/agent-mail` skill** | `skills/agent-mail/SKILL.md` | Teaches the 4-step cross-repo contract lifecycle (`[PROPOSED] -> [ACCEPTED] -> [DELIVERED] -> [VERIFIED]`), ACK etiquette, `mark_read: false` peek rules, and safe escalation boundaries. |
-| **Silent mail watcher** | `scripts/mail-watcher.mjs` | Zero-LLM polling CLI for Linux `systemd` timers and Windows Task Scheduler. Exits silently with 0 tokens when empty, deduplicates `seenIds`, ignores self-authored messages, and supports `--mode notify` (default) and opt-in rate-limited `--mode dispatch`. |
+| **Silent mail watcher** | `scripts/mail-watcher.mjs` | Zero-LLM polling CLI for Linux `systemd` timers and Windows Task Scheduler. Exits silently with 0 tokens when empty, deduplicates `seenIds`, ignores self-authored messages, and supports `--mode notify` (default), observable `--mode herdr` (stage or submit into idle Herdr panes), and hardened `--mode dispatch` (sender/tag gates, `--worktree` isolation, 45m timeout, automatic `[FAILED]`/`[STALLED]` reply + webhook). |
 
 ## Configuration
 
 Settings resolve in ascending priority:
-1. Global fallback: `~/.gemini/config/agent-mail.json` (respects `GEMINI_HOME`)
-2. Repository config: `<workspace>/.agents/agent-mail.json`
-3. Environment overrides: `AGY_AGENT_MAIL_*`
+1. Global top-level defaults: `~/.gemini/config/agent-mail.json` (respects `GEMINI_HOME`)
+2. Matched `workspaces[key]` entry inside `~/.gemini/config/agent-mail.json` (exact normalized path -> deepest parent / linked git worktree parent -> directory basename)
+3. Repository config: `<workspace>/.agents/agent-mail.json`
+4. Environment overrides: `AGY_AGENT_MAIL_*`
 
-### Schema (`.agents/agent-mail.json`)
+### Machine-Local Multi-Workspace Schema (`~/.gemini/config/agent-mail.json`)
+
+Recommended for mapping multiple repositories and git worktrees outside git without adding `.agents/agent-mail.json` inside every checkout:
+
+```json
+{
+  "serverUrl": "http://127.0.0.1:8765/mcp/",
+  "hubProject": "/workspace/coordination-hub",
+  "webUrl": "http://127.0.0.1:8765/",
+  "tokenEnv": "AGY_AGENT_MAIL_TOKEN",
+  "dispatchAllowedFrom": ["coordinator"],
+  "dispatchRequireTag": "[GO]",
+  "workspaces": {
+    "/workspace/service-a": { "agent": "service-a", "role": "Core" },
+    "C:\\work\\datalake": { "agent": "service-datalake", "role": "Datalake" }
+  }
+}
+```
+
+### Per-Repository Schema (`.agents/agent-mail.json`)
 
 ```json
 {
@@ -42,7 +62,7 @@ Settings resolve in ascending priority:
 }
 ```
 
-> **Security note:** Never put private hostnames, internal IPs, or raw bearer tokens into tracked public repository configs. Keep machine-specific URLs in `~/.gemini/config/agent-mail.json` (or `.agents/agent-mail.json` in private repos only) and pass bearer tokens exclusively via `AGY_AGENT_MAIL_TOKEN` (or `tokenEnv`). Repo-level `.agents/agent-mail.json` `tokenEnv` is restricted to `AGY_AGENT_MAIL_*` / `AGENT_MAIL_*` variable names, and global bearer tokens are never attached if an untrusted repo overrides `serverUrl` to a different non-loopback origin (unless `AGY_AGENT_MAIL_TRUST_REPO_SERVER_URL=1` or `AGY_AGENT_MAIL_SERVER_URL` is set).
+> **Security note:** Never put private hostnames, internal IPs, or raw bearer tokens into tracked public repository configs. Keep machine-specific URLs in `~/.gemini/config/agent-mail.json` (or `.agents/agent-mail.json` in private repos only) and pass bearer tokens exclusively via `AGY_AGENT_MAIL_TOKEN` (or `tokenEnv`). Repo-level `.agents/agent-mail.json` `tokenEnv` is restricted to `AGY_AGENT_MAIL_*` / `AGENT_MAIL_*` variable names, global bearer tokens are never attached if an untrusted repo overrides `serverUrl` to a different non-loopback origin (unless `AGY_AGENT_MAIL_TRUST_REPO_SERVER_URL=1` or `AGY_AGENT_MAIL_SERVER_URL` is set), and global `dispatchAllowedFrom` / `dispatchRequireTag` policies cannot be weakened by repo configs.
 
 ### Environment Overrides
 
@@ -57,9 +77,17 @@ Settings resolve in ascending priority:
 - `AGY_AGENT_MAIL_TOKEN` / `AGY_AGENT_MAIL_TOKEN_ENV` (optional bearer auth from env)
 - `AGY_AGENT_MAIL_DATA_DIR` (recommended for standalone `systemd`/Task Scheduler watcher runs so `seenIds` persist across reboots; defaults to `PLUGIN_DATA`, `<ANTIGRAVITY_APP_DATA_DIR>/plugin_data/agy-agent-mail`, single installed surface `plugin_data/agy-agent-mail`, or per-UID `os.tmpdir()`)
 - `AGY_AGENT_MAIL_TRUST_REPO_SERVER_URL` (`1`/`true` to explicitly allow repo `.agents/agent-mail.json` remote `serverUrl` overrides to use global bearer tokens)
-- `AGY_AGENT_MAIL_WEBHOOK_URL` (optional HTTP(S) webhook for `mail-watcher.mjs --mode notify`)
+- `AGY_AGENT_MAIL_DISPATCH_ALLOWED_FROM` (comma-separated allowed sender names for `herdr --herdr-submit` and `dispatch`)
+- `AGY_AGENT_MAIL_DISPATCH_REQUIRE_TAG` (required subject/first-line tag such as `[GO]` for `herdr --herdr-submit` and `dispatch`)
+- `AGY_AGENT_MAIL_WEBHOOK_URL` (optional HTTP(S) webhook for `mail-watcher.mjs --mode notify` and failed `--mode dispatch` alerts)
 
 ## Silent Mail Watcher Setup
+
+### Watcher Modes
+
+- **`--mode notify` (default, 0 LLM tokens):** prints compact JSON and optionally POSTs to `AGY_AGENT_MAIL_WEBHOOK_URL` / `--webhook-env`.
+- **`--mode herdr` (observable supervised mode):** locates an idle Herdr pane via `herdr agent list` / `herdr pane list`, emits a best-effort toast (`herdr notification show`), and stages the prompt without submitting (`--herdr-stage`, default via `herdr pane send-text`) or submits explicitly (`--herdr-submit` via `herdr agent prompt`, gated by `dispatchAllowedFrom` + `dispatchRequireTag` + cooldown/hourly cap). If no idle pane is available or Herdr is offline, `seenIds` are NOT consumed so the next poll retries automatically (pass `--herdr-fallback-notify` to fall back to notify output instead).
+- **`--mode dispatch` (opt-in headless mode):** supports `--allow-from`, `--require-tag`, `--agy-mode <accept-edits|auto|plan>`, `--print-timeout <duration>`, `--dispatch-timeout-ms` up to `2700000` (45 minutes), and `--worktree` (detached git worktree under `<watcherDir>/worktrees/`, auto-cleaned only when completely clean and preserved on edits/failures). On non-zero exit, signal, or timeout, automatically posts `[FAILED]` / `[STALLED]` back to Agent Mail (`reply_message` with `send_message` fallback, redacted stderr tail + worktree path) and fires `webhookUrl`.
 
 ### Linux (`systemd` user timer)
 

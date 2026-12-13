@@ -476,28 +476,178 @@ function getUrlOrigin(urlStr) {
   }
 }
 
+function normalizeStringList(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((x) => String(x ?? "").trim()).filter(Boolean);
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    return raw
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function resolveNonWeakeningPolicy(envVal, globalVal, repoVal, explicitConfig, hasValue) {
+  if (hasValue(envVal)) return envVal;
+  if (hasValue(globalVal) && !explicitConfig) return globalVal;
+  if (hasValue(repoVal)) return repoVal;
+  return globalVal;
+}
+
+/**
+ * If `dir` (or an ancestor up to 16 levels) is a linked git worktree whose `.git` entry
+ * is a pointer file (`gitdir: <mainRepo>/.git/worktrees/<name>`), resolve `<mainRepo>`
+ * without spawning a subprocess. Returns `""` for normal repos or unreadable paths.
+ * @param {string} dir
+ * @returns {string}
+ */
+export function resolveGitWorktreeParent(dir) {
+  if (!dir || typeof dir !== "string") return "";
+  let cur = path.resolve(dir);
+  for (let depth = 0; depth < 16; depth += 1) {
+    try {
+      const dotGit = path.join(cur, ".git");
+      if (fs.existsSync(dotGit)) {
+        const st = fs.statSync(dotGit);
+        if (st.isDirectory()) return "";
+        if (!st.isFile() || st.size > 4096) return "";
+        const content = stripBom(fs.readFileSync(dotGit, "utf8")).trim();
+        const m = content.match(/^gitdir:\s*(.+)$/im);
+        if (!m) return "";
+        const gitDir = path.resolve(cur, m[1].trim());
+        const norm = gitDir.replace(/\\/g, "/");
+        const idx = norm.toLowerCase().lastIndexOf("/.git/worktrees/");
+        if (idx <= 0) return "";
+        return gitDir.slice(0, idx);
+      }
+    } catch {
+      return "";
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return "";
+}
+
+/**
+ * Match candidate workspace directories against a global `workspaces` map.
+ * Priority:
+ *   1. Exact normalized path match
+ *   2. Deepest parent-directory match (including linked git worktree parent repo)
+ *   3. Directory basename match (only for separator-free keys)
+ *
+ * @param {Record<string, any> | null | undefined} workspacesMap
+ * @param {string[]} candidates
+ * @param {string} [platform]
+ * @returns {{ key: string, entry: Record<string, any>, matchedPath: string } | null}
+ */
+export function matchGlobalWorkspaceEntry(workspacesMap, candidates, platform = process.platform) {
+  if (!workspacesMap || typeof workspacesMap !== "object" || Array.isArray(workspacesMap)) return null;
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+
+  const pathEntries = [];
+  const baseEntries = [];
+  for (const [rawKey, entry] of Object.entries(workspacesMap)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const trimmedKey = String(rawKey || "").trim();
+    if (!trimmedKey) continue;
+    if (!trimmedKey.includes("/") && !trimmedKey.includes("\\")) {
+      const normBase = platform === "win32" ? trimmedKey.toLowerCase() : trimmedKey;
+      baseEntries.push({ rawKey: trimmedKey, normBase, entry });
+    } else {
+      const normKey = normalizeWorkspacePath(trimmedKey, platform);
+      if (normKey) pathEntries.push({ rawKey: trimmedKey, normKey, entry });
+    }
+  }
+
+  // Build expanded probe paths: candidate itself + its linked git worktree parent (if any)
+  const probes = [];
+  const seenProbe = new Set();
+  for (const cand of candidates) {
+    const addProbe = (p) => {
+      const norm = normalizeWorkspacePath(p, platform);
+      if (!norm || seenProbe.has(norm)) return;
+      seenProbe.add(norm);
+      probes.push({ raw: p, norm });
+    };
+    addProbe(cand);
+    const wtParent = resolveGitWorktreeParent(cand);
+    if (wtParent) addProbe(wtParent);
+  }
+
+  // 1. Exact normalized path match
+  for (const probe of probes) {
+    for (const pe of pathEntries) {
+      if (probe.norm === pe.normKey) {
+        return { key: pe.rawKey, entry: pe.entry, matchedPath: probe.raw };
+      }
+    }
+  }
+
+  // 2. Deepest parent-directory match (strict segment boundary)
+  let bestParent = null;
+  for (const probe of probes) {
+    for (const pe of pathEntries) {
+      const prefix = pe.normKey === "/" ? "/" : `${pe.normKey}/`;
+      if (probe.norm.startsWith(prefix)) {
+        if (!bestParent || pe.normKey.length > bestParent.normKey.length) {
+          bestParent = { key: pe.rawKey, normKey: pe.normKey, entry: pe.entry, matchedPath: probe.raw };
+        }
+      }
+    }
+  }
+  if (bestParent) {
+    return { key: bestParent.key, entry: bestParent.entry, matchedPath: bestParent.matchedPath };
+  }
+
+  // 3. Basename match (separator-free keys only)
+  for (const probe of probes) {
+    const parts = probe.norm.split("/").filter(Boolean);
+    const base = parts.length > 0 ? parts[parts.length - 1] : "";
+    if (!base) continue;
+    const cmpBase = platform === "win32" ? base.toLowerCase() : base;
+    for (const be of baseEntries) {
+      if (cmpBase === be.normBase) {
+        return { key: be.rawKey, entry: be.entry, matchedPath: probe.raw };
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * Load declarative agent-mail configuration cleanly without hardcoded host defaults.
  * Priority (lowest -> highest):
- *   1. Global fallback `<GEMINI_HOME>/config/agent-mail.json`
- *   2. Workspace `.agents/agent-mail.json` (or explicit `opts.configPath`)
- *   3. `AGY_AGENT_MAIL_*` environment overrides
+ *   1. Global top-level defaults `<GEMINI_HOME>/config/agent-mail.json`
+ *   2. Matched `global.workspaces[key]` entry (exact normalized path -> deepest parent / worktree parent -> basename)
+ *   3. Workspace `.agents/agent-mail.json` (or explicit `opts.configPath`)
+ *   4. `AGY_AGENT_MAIL_*` environment overrides
  *
  * Security boundaries:
  * - Bearer tokens are ONLY read from environment variables, never from plaintext fields in JSON.
  * - Untrusted repo `.agents/agent-mail.json` may only reference `AGY_AGENT_MAIL_*` or
  *   `AGENT_MAIL_*` env names in `tokenEnv` (preventing exfiltration of unrelated host secrets).
  * - Global/default bearer tokens are NOT sent when an untrusted repo overrides `serverUrl` to
- *   a different remote origin unless `AGY_AGENT_MAIL_SERVER_URL` or
+ *   a different non-loopback origin unless `AGY_AGENT_MAIL_SERVER_URL` or
  *   `AGY_AGENT_MAIL_TRUST_REPO_SERVER_URL=1` explicitly authorizes it.
+ * - Global `dispatchAllowedFrom` and `dispatchRequireTag` policies cannot be weakened by
+ *   an untrusted repo `.agents/agent-mail.json`.
  *
  * @param {{ payload?: any, cwd?: string, configPath?: string, env?: NodeJS.ProcessEnv, homeDir?: string, defaultTimeoutMs?: number, platform?: string }} [opts]
  */
 export function loadAgentMailConfig(opts = {}) {
   const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
   const defaultTimeoutMs = opts.defaultTimeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS;
   const globalConfigPath = path.join(resolveGeminiHome({ env, homeDir: opts.homeDir }), "config", "agent-mail.json");
   const globalRaw = readJsonFileSafe(globalConfigPath);
+  const globalObj = globalRaw && typeof globalRaw === "object" && !Array.isArray(globalRaw) ? globalRaw : null;
+
+  const candidates = collectWorkspaceCandidates(opts.payload, { cwd: opts.cwd, platform });
 
   let repoConfigPath = "";
   let repoRaw = null;
@@ -506,10 +656,12 @@ export function loadAgentMailConfig(opts = {}) {
 
   if (explicitConfig) {
     repoConfigPath = path.resolve(opts.configPath.trim());
-    repoRaw = readJsonFileSafe(repoConfigPath);
+    const parsedExplicit = readJsonFileSafe(repoConfigPath);
+    if (parsedExplicit && typeof parsedExplicit === "object" && !Array.isArray(parsedExplicit)) {
+      repoRaw = parsedExplicit;
+    }
     workspaceDir = opts.cwd ? path.resolve(opts.cwd) : path.dirname(repoConfigPath);
   } else {
-    const candidates = collectWorkspaceCandidates(opts.payload, { cwd: opts.cwd, platform: opts.platform });
     for (const dir of candidates) {
       const cand = path.join(dir, ".agents", "agent-mail.json");
       const parsed = readJsonFileSafe(cand);
@@ -525,22 +677,31 @@ export function loadAgentMailConfig(opts = {}) {
     }
   }
 
+  const wsMatchCandidates = workspaceDir ? [workspaceDir, ...candidates] : candidates;
+  const wsMatch = matchGlobalWorkspaceEntry(globalObj?.workspaces, wsMatchCandidates, platform);
+  const globalWorkspaceRaw = wsMatch?.entry ?? null;
+
   const merged = {};
-  if (globalRaw && typeof globalRaw === "object" && !Array.isArray(globalRaw)) {
-    Object.assign(merged, globalRaw);
+  if (globalObj) {
+    for (const [k, v] of Object.entries(globalObj)) {
+      if (k !== "workspaces") merged[k] = v;
+    }
   }
-  if (repoRaw && typeof repoRaw === "object" && !Array.isArray(repoRaw)) {
+  if (globalWorkspaceRaw) {
+    Object.assign(merged, globalWorkspaceRaw);
+  }
+  if (repoRaw) {
     Object.assign(merged, repoRaw);
   }
 
-  const hasFileConfig = Boolean(repoRaw || globalRaw);
+  const hasFileConfig = Boolean(repoRaw || globalObj);
   const envEnabled = parseOptionalBool(env.AGY_AGENT_MAIL_ENABLED);
   const fileEnabled = parseOptionalBool(merged.enabled);
   const enabled = envEnabled !== null ? envEnabled : fileEnabled !== null ? fileEnabled : true;
 
   const envServerUrl = parseHttpUrl(String(env.AGY_AGENT_MAIL_SERVER_URL ?? ""));
   const repoServerUrl = parseHttpUrl(String(repoRaw?.serverUrl ?? ""));
-  const globalServerUrl = parseHttpUrl(String(globalRaw?.serverUrl ?? ""));
+  const globalServerUrl = parseHttpUrl(String(globalWorkspaceRaw?.serverUrl ?? globalObj?.serverUrl ?? ""));
   const serverUrl = envServerUrl || repoServerUrl || globalServerUrl;
   const serverUrlFromRepo = Boolean(!envServerUrl && !explicitConfig && repoServerUrl);
 
@@ -556,6 +717,22 @@ export function loadAgentMailConfig(opts = {}) {
     3_600_000,
   );
 
+  // Security gates for dispatch/herdr-submit: global policies cannot be weakened by untrusted repo configs
+  const dispatchAllowedFrom = resolveNonWeakeningPolicy(
+    normalizeStringList(env.AGY_AGENT_MAIL_DISPATCH_ALLOWED_FROM),
+    normalizeStringList(globalWorkspaceRaw?.dispatchAllowedFrom ?? globalObj?.dispatchAllowedFrom),
+    normalizeStringList(repoRaw?.dispatchAllowedFrom),
+    explicitConfig,
+    (v) => v.length > 0,
+  );
+  const dispatchRequireTag = resolveNonWeakeningPolicy(
+    String(env.AGY_AGENT_MAIL_DISPATCH_REQUIRE_TAG ?? "").trim(),
+    String(globalWorkspaceRaw?.dispatchRequireTag ?? globalObj?.dispatchRequireTag ?? "").trim(),
+    String(repoRaw?.dispatchRequireTag ?? "").trim(),
+    explicitConfig,
+    (v) => v.length > 0,
+  );
+
   // Guard bearer token resolution against untrusted repo `.agents/agent-mail.json` exfiltration
   const trustRepoServer = parseOptionalBool(env.AGY_AGENT_MAIL_TRUST_REPO_SERVER_URL) === true;
   const repoOriginTrusted =
@@ -568,7 +745,7 @@ export function loadAgentMailConfig(opts = {}) {
   if (repoOriginTrusted) {
     const envTokenEnv = String(env.AGY_AGENT_MAIL_TOKEN_ENV ?? "").trim();
     const repoTokenEnv = String(repoRaw?.tokenEnv ?? "").trim();
-    const globalTokenEnv = String(globalRaw?.tokenEnv ?? "").trim();
+    const globalTokenEnv = String(globalWorkspaceRaw?.tokenEnv ?? globalObj?.tokenEnv ?? "").trim();
 
     authToken = String(env.AGY_AGENT_MAIL_TOKEN ?? "").trim();
     if (!authToken && envTokenEnv && ENV_NAME_RE.test(envTokenEnv)) {
@@ -591,7 +768,8 @@ export function loadAgentMailConfig(opts = {}) {
     configured,
     enabled,
     hasFileConfig,
-    sourcePath: repoConfigPath || (globalRaw ? globalConfigPath : ""),
+    sourcePath: repoConfigPath || (globalObj ? globalConfigPath : ""),
+    matchedWorkspaceKey: wsMatch?.key || "",
     workspaceDir,
     serverUrl,
     hubProject,
@@ -601,6 +779,8 @@ export function loadAgentMailConfig(opts = {}) {
     timeoutMs,
     pollIntervalMs,
     authToken,
+    dispatchAllowedFrom,
+    dispatchRequireTag,
   };
 }
 
@@ -727,27 +907,28 @@ async function postJsonRpc(url, body, headers, timeoutMs, fetchImpl) {
 }
 
 /**
- * Call `fetch_inbox` over HTTP JSON-RPC (`POST <serverUrl>`), strictly with `mark_read: false`.
- * Tries direct stateless `tools/call` first, then falls back to `initialize` + `Mcp-Session-Id`
- * if required by the server, all within a single total deadline.
+ * Invoke an MCP tool over HTTP JSON-RPC (`POST <serverUrl>`) with direct stateless
+ * `tools/call` first and automatic `initialize` + `Mcp-Session-Id` retry on session error.
+ * Handles both `application/json` and `text/event-stream` (SSE) responses within one deadline.
  *
- * @param {{ serverUrl: string, hubProject: string, agent: string, timeoutMs?: number, authToken?: string }} config
- * @param {{ limit?: number, includeBodies?: boolean, unreadOnly?: boolean, urgentOnly?: boolean, fetchImpl?: typeof fetch }} [opts]
- * @returns {Promise<{ ok: true, messages: Array<Record<string, any>> } | { ok: false, error: string }>}
+ * @param {{ serverUrl: string, timeoutMs?: number, authToken?: string }} config
+ * @param {string} toolName
+ * @param {Record<string, any>} toolArgs
+ * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number }} [opts]
+ * @returns {Promise<{ ok: true, rpc: any } | { ok: false, error: string }>}
  */
-export async function fetchInbox(config, opts = {}) {
+export async function callMcpTool(config, toolName, toolArgs, opts = {}) {
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") {
     return { ok: false, error: "fetch_unavailable" };
   }
   const serverUrl = parseHttpUrl(config?.serverUrl);
-  if (!serverUrl || !config?.hubProject || !config?.agent) {
+  if (!serverUrl || !toolName) {
     return { ok: false, error: "incomplete_config" };
   }
 
-  const totalTimeoutMs = clampInt(config.timeoutMs, DEFAULT_HOOK_TIMEOUT_MS, 200, 10_000);
+  const totalTimeoutMs = clampInt(opts.timeoutMs ?? config.timeoutMs, DEFAULT_HOOK_TIMEOUT_MS, 200, 10_000);
   const deadline = Date.now() + totalTimeoutMs;
-  const limit = clampInt(opts.limit, 10, 1, 50);
 
   const baseHeaders = {
     "Content-Type": "application/json",
@@ -757,23 +938,13 @@ export async function fetchInbox(config, opts = {}) {
     baseHeaders.Authorization = `Bearer ${config.authToken}`;
   }
 
-  const args = {
-    project_key: config.hubProject,
-    agent_name: config.agent,
-    include_bodies: Boolean(opts.includeBodies),
-    mark_read: false,
-    limit,
-  };
-  if (opts.unreadOnly === true) args.unread_only = true;
-  if (opts.urgentOnly === true) args.urgent_only = true;
-
   const callBody = {
     jsonrpc: "2.0",
     id: 1,
     method: "tools/call",
     params: {
-      name: "fetch_inbox",
-      arguments: args,
+      name: toolName,
+      arguments: toolArgs,
     },
   };
 
@@ -781,9 +952,8 @@ export async function fetchInbox(config, opts = {}) {
     const rem1 = deadline - Date.now();
     if (rem1 <= 50) return { ok: false, error: "timeout" };
     const first = await postJsonRpc(serverUrl, callBody, baseHeaders, rem1, fetchImpl);
-    if (first.ok && first.rpc && !first.rpc.error) {
-      const messages = extractInboxMessages(first.rpc);
-      if (messages !== null) return { ok: true, messages };
+    if (first.ok && first.rpc && !first.rpc.error && first.rpc.result?.isError !== true) {
+      return { ok: true, rpc: first.rpc };
     }
 
     if (!needsSessionHandshake(first.status, first.rpc)) {
@@ -834,9 +1004,8 @@ export async function fetchInbox(config, opts = {}) {
     const remRetry = deadline - Date.now();
     if (remRetry <= 100) return { ok: false, error: "timeout_before_retry" };
     const retry = await postJsonRpc(serverUrl, { ...callBody, id: 2 }, sessionHeaders, remRetry, fetchImpl);
-    if (retry.ok && retry.rpc && !retry.rpc.error) {
-      const messages = extractInboxMessages(retry.rpc);
-      if (messages !== null) return { ok: true, messages };
+    if (retry.ok && retry.rpc && !retry.rpc.error && retry.rpc.result?.isError !== true) {
+      return { ok: true, rpc: retry.rpc };
     }
     return { ok: false, error: retry.rpc?.error?.message || `retry_http_${retry.status}` };
   } catch (err) {
@@ -845,13 +1014,125 @@ export async function fetchInbox(config, opts = {}) {
 }
 
 /**
+ * Call `fetch_inbox` over HTTP JSON-RPC (`POST <serverUrl>`), strictly with `mark_read: false`.
+ *
+ * @param {{ serverUrl: string, hubProject: string, agent: string, timeoutMs?: number, authToken?: string }} config
+ * @param {{ limit?: number, includeBodies?: boolean, unreadOnly?: boolean, urgentOnly?: boolean, fetchImpl?: typeof fetch }} [opts]
+ * @returns {Promise<{ ok: true, messages: Array<Record<string, any>> } | { ok: false, error: string }>}
+ */
+export async function fetchInbox(config, opts = {}) {
+  if (!config?.serverUrl || !config?.hubProject || !config?.agent) {
+    return { ok: false, error: "incomplete_config" };
+  }
+  const limit = clampInt(opts.limit, 10, 1, 50);
+  const args = {
+    project_key: config.hubProject,
+    agent_name: config.agent,
+    include_bodies: Boolean(opts.includeBodies),
+    mark_read: false,
+    limit,
+  };
+  if (opts.unreadOnly === true) args.unread_only = true;
+  if (opts.urgentOnly === true) args.urgent_only = true;
+
+  const call = await callMcpTool(config, "fetch_inbox", args, { fetchImpl: opts.fetchImpl });
+  if (!call.ok) return call;
+  const messages = extractInboxMessages(call.rpc);
+  if (messages === null) return { ok: false, error: "malformed_inbox_payload" };
+  return { ok: true, messages };
+}
+
+/**
+ * Send a bounded JSON-RPC `reply_message` back to a triggering message thread.
+ * @param {{ serverUrl: string, hubProject: string, agent: string, timeoutMs?: number, authToken?: string }} config
+ * @param {{ messageId: number, bodyMd: string, importance?: string, ackRequired?: boolean, subjectPrefix?: string, to?: string[] }} params
+ * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number }} [opts]
+ */
+export async function replyMessage(config, params, opts = {}) {
+  const msgId = Number(params?.messageId);
+  if (!config?.serverUrl || !config?.hubProject || !config?.agent || !Number.isInteger(msgId) || !params?.bodyMd) {
+    return { ok: false, error: "incomplete_reply_params" };
+  }
+  const args = {
+    project_key: config.hubProject,
+    message_id: msgId,
+    sender_name: config.agent,
+    body_md: String(params.bodyMd),
+  };
+  if (params.importance) args.importance = params.importance;
+  if (typeof params.ackRequired === "boolean") args.ack_required = params.ackRequired;
+  if (params.subjectPrefix) args.subject_prefix = params.subjectPrefix;
+  if (Array.isArray(params.to) && params.to.length > 0) args.to = params.to;
+  return callMcpTool(config, "reply_message", args, opts);
+}
+
+/**
+ * Send a bounded JSON-RPC `send_message` (used as fallback when `reply_message` fails).
+ * @param {{ serverUrl: string, hubProject: string, agent: string, timeoutMs?: number, authToken?: string }} config
+ * @param {{ to: string[], subject: string, bodyMd: string, threadId?: string, importance?: string, ackRequired?: boolean }} params
+ * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number }} [opts]
+ */
+export async function sendMessage(config, params, opts = {}) {
+  const recipients = Array.isArray(params?.to) ? params.to.map((x) => String(x || "").trim()).filter(Boolean) : [];
+  if (
+    !config?.serverUrl ||
+    !config?.hubProject ||
+    !config?.agent ||
+    recipients.length === 0 ||
+    !params?.subject ||
+    !params?.bodyMd
+  ) {
+    return { ok: false, error: "incomplete_send_params" };
+  }
+  const args = {
+    project_key: config.hubProject,
+    sender_name: config.agent,
+    to: recipients,
+    subject: String(params.subject),
+    body_md: String(params.bodyMd),
+  };
+  if (params.threadId) args.thread_id = String(params.threadId);
+  if (params.importance) args.importance = params.importance;
+  if (typeof params.ackRequired === "boolean") args.ack_required = params.ackRequired;
+  return callMcpTool(config, "send_message", args, opts);
+}
+
+const REDACT_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi,
+  /\b(https?:\/\/)[^:\s/@]+:[^@\s]+@/gi,
+  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\b(?:ghp_|ghs_|github_pat_|sk-[A-Za-z0-9_-]*|AIza[A-Za-z0-9_-]*|xox[baprs]-)[A-Za-z0-9._-]{8,}\b/g,
+  /((?:token|secret|password|passwd|api[_-]?key|auth)\s*[:=]\s*["']?)[^\s"',;]{6,}/gi,
+];
+
+/**
+ * Redact common credential patterns and normalize to a bounded single line for failure replies.
+ * Pass `{ tail: true }` to keep the trailing portion (useful for stderr failure tails).
+ * @param {any} raw
+ * @param {number} [maxLen]
+ * @param {{ tail?: boolean }} [opts]
+ * @returns {string}
+ */
+export function redactSecretsSingleLine(raw, maxLen = 400, opts = {}) {
+  let text = String(raw ?? "");
+  for (const re of REDACT_PATTERNS) {
+    text = text.replace(re, (_match, prefix) => {
+      if (typeof prefix !== "string") return "[REDACTED]";
+      return prefix.endsWith("://") ? `${prefix}[REDACTED]@` : `${prefix}[REDACTED]`;
+    });
+  }
+  return sanitizeSingleLine(text, maxLen, opts);
+}
+
+/**
  * Sanitize untrusted inbox fields before inserting them into a systemMessage.
  * Strips ASCII control characters and collapses whitespace/backticks.
  * @param {any} raw
  * @param {number} [maxLen]
+ * @param {{ tail?: boolean }} [opts]
  * @returns {string}
  */
-export function sanitizeSingleLine(raw, maxLen = 100) {
+export function sanitizeSingleLine(raw, maxLen = 100, opts = {}) {
   let out = "";
   const str = String(raw ?? "");
   for (let i = 0; i < str.length; i += 1) {
@@ -860,7 +1141,8 @@ export function sanitizeSingleLine(raw, maxLen = 100) {
   }
   const clean = out.replace(/`/g, "'").replace(/\s+/g, " ").trim();
   if (clean.length <= maxLen) return clean;
-  return `${clean.slice(0, Math.max(1, maxLen - 3))}...`;
+  const keep = Math.max(1, maxLen - 3);
+  return opts?.tail ? `...${clean.slice(-keep)}` : `${clean.slice(0, keep)}...`;
 }
 
 /**
