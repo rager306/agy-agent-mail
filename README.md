@@ -12,10 +12,15 @@ agy plugin install https://github.com/rager306/agy-agent-mail
 
 ### oh-my-pi (`omp`)
 
+Install as an OMP extension package (loads **both** `extensions/omp-agent-mail.mjs` lifecycle guards/status bar and the `/agent-mail` skill):
+
 ```bash
-omp plugin marketplace add https://github.com/rager306/agy-agent-mail
-omp plugin install agy-agent-mail@agy-agent-mail
+omp plugin install git+https://github.com/rager306/agy-agent-mail.git
+# Or link a local checkout during development:
+# omp plugin link /path/to/agy-agent-mail
 ```
+
+> Note: Installing via `omp plugin marketplace add` + `install` loads `skills/` only and does not activate `package.json` `omp.extensions` in `omp v19.7.x`. Use `omp plugin install git+...` (or `omp plugin link`) for full extension + skill support.
 
 Install independently inside each OS boundary (never symlink plugins across `/mnt/c/` between Windows and WSL). When using `omp`, ensure your `agent-mail` MCP server is also registered in `~/.omp/agent/mcp.json` so the agent can call `fetch_inbox`, `acknowledge_message`, and `reply_message`.
 
