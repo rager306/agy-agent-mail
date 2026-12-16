@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0
+
+- **Native `oh-my-pi` (`omp`) / Pi support in the same repository:**
+  - Added zero-dependency in-process extension `extensions/omp-agent-mail.mjs` (`session_start`, `before_agent_start`, `session_stop`, `mcp_notification`, `session_switch`) with OMP status bar (`mail: Xu/Yack`), UI notifications, signature-gated Turn-1/mid-session injections, and one-time `session_stop` ACK reminders.
+  - Added `package.json` (`"omp"` / `"pi"` manifests) and `.omp-plugin/marketplace.json` for `omp plugin marketplace add` / `install` while keeping `agy plugin validate --strict` clean.
+  - Added `<OMP_AGENT_DIR>/agent-mail.json` (`~/.omp/agent/agent-mail.json`, honoring `PI_CODING_AGENT_DIR` / `PI_CONFIG_DIR`) as a fallback global config when `<GEMINI_HOME>/config/agent-mail.json` is absent, so dual-harness users share one config while OMP-only users need no `.gemini` folder.
+  - Added `--harness omp` (`--omp-bin`, `--omp-only-mcp`, `--omp-max-time`, `--omp-auto-approve`) to `scripts/mail-watcher.mjs --mode dispatch`.
+
 ## 1.1.0
 
 - **Global multi-workspace map (`workspaces`)** in `<GEMINI_HOME>/config/agent-mail.json`: resolves workspaces by exact normalized path, deepest parent directory (including linked git worktree `.git` pointer parents), or directory basename without creating `.agents/agent-mail.json` inside every repo; preserves cross-origin token-exfiltration guards and prevents untrusted repo configs from weakening global `dispatchAllowedFrom` / `dispatchRequireTag` gates.

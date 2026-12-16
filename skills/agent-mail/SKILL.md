@@ -1,7 +1,7 @@
 ---
 name: agent-mail
 description: "Coordinate cross-repo tasks through mcp_agent_mail_rust using the 4-step contract lifecycle ([PROPOSED], [ACCEPTED], [DELIVERED], [VERIFIED]), ACK etiquette, non-consuming peeks, and zero-leak declarative configuration."
-compatibility: "Requires an accessible mcp_agent_mail_rust MCP server and declarative .agents/agent-mail.json, ~/.gemini/config/agent-mail.json, or AGY_AGENT_MAIL_* configuration."
+compatibility: "Requires an accessible mcp_agent_mail_rust MCP server and declarative .agents/agent-mail.json, ~/.gemini/config/agent-mail.json, ~/.omp/agent/agent-mail.json, or AGY_AGENT_MAIL_* configuration."
 ---
 
 # Agent Mail Coordination (`/agent-mail`)
@@ -36,8 +36,8 @@ Keep every multi-repo deliverable inside a single `thread_id` with explicit stat
 ## 4. Declarative Configuration Schema
 
 Configuration merges in ascending priority:
-1. `~/.gemini/config/agent-mail.json` top-level defaults (honors `GEMINI_HOME`)
-2. Matched `workspaces[key]` entry in `~/.gemini/config/agent-mail.json` (exact normalized path -> deepest parent / linked git worktree parent -> basename)
+1. Global defaults: `~/.gemini/config/agent-mail.json` (honors `GEMINI_HOME`), falling back to `~/.omp/agent/agent-mail.json` (honors `PI_CODING_AGENT_DIR` / `PI_CONFIG_DIR`) when the Gemini config is absent
+2. Matched `workspaces[key]` entry in the global config (exact normalized path -> deepest parent / linked git worktree parent -> basename)
 3. `<workspace>/.agents/agent-mail.json` (repo-local override; cannot weaken global `dispatchAllowedFrom` / `dispatchRequireTag` or forward global tokens to untrusted remote origins)
 4. `AGY_AGENT_MAIL_*` environment variables (`SERVER_URL`, `HUB_PROJECT`, `AGENT`, `ROLE`, `WEB_URL`, `TIMEOUT_MS`, `POLL_INTERVAL_MS`, `ENABLED`, `TOKEN`, `TOKEN_ENV`, `DISPATCH_ALLOWED_FROM`, `DISPATCH_REQUIRE_TAG`)
 
@@ -74,8 +74,12 @@ Run `scripts/mail-watcher.mjs` from a Linux `systemd` user timer or Windows Task
   node scripts/mail-watcher.mjs --cwd /path/to/repo --mode herdr
   ```
   Finds an idle Herdr pane matching `--cwd` (or `--herdr-pane <id>`), shows a best-effort toast (`herdr notification show`), and stages the prompt without submitting (`herdr pane send-text`). Pass `--herdr-submit` to submit via `herdr agent prompt` (enforcing `dispatchAllowedFrom`, `dispatchRequireTag`, cooldown, and hourly caps). When no idle pane is available, `seenIds` are NOT consumed so the next tick retries cleanly (pass `--herdr-fallback-notify` to fall back to notify mode instead).
-- **Opt-in headless dispatch mode (bounded one-shot `agy` run):**
+- **Opt-in headless dispatch mode (bounded one-shot `agy` or `omp` run):**
   ```bash
+  # Antigravity (default --harness agy)
   node scripts/mail-watcher.mjs --cwd /path/to/repo --mode dispatch --worktree --allow-from coordinator --require-tag "[GO]" --agy-mode accept-edits --print-timeout 45m --dispatch-timeout-ms 2700000
+
+  # oh-my-pi (--harness omp; passes -p --only-mcp agent-mail by default)
+  node scripts/mail-watcher.mjs --cwd /path/to/repo --mode dispatch --harness omp --worktree --allow-from coordinator --require-tag "[GO]" --omp-max-time 45m --dispatch-timeout-ms 2700000
   ```
-  Deduplicates `seenIds`, ignores self-authored messages, acquires an ownership-tokenized PID lockfile, enforces sender/tag gates, cooldown, and hourly caps, runs `agy` with `shell: false` inside an optional isolated detached git worktree, and automatically posts `[FAILED]` / `[STALLED]` back to Agent Mail (with redacted stderr + preserved worktree path) plus `webhookUrl` on non-zero exit or timeout.
+  Deduplicates `seenIds`, ignores self-authored messages, acquires an ownership-tokenized PID lockfile, enforces sender/tag gates, cooldown, and hourly caps, runs `agy` or `omp` with `shell: false` inside an optional isolated detached git worktree, and automatically posts `[FAILED]` / `[STALLED]` back to Agent Mail (with redacted stderr + preserved worktree path) plus `webhookUrl` on non-zero exit or timeout. Note: in `oh-my-pi`, configure the `agent-mail` MCP server in `~/.omp/agent/mcp.json` so the agent can call `fetch_inbox` / `acknowledge_message` / `reply_message`.

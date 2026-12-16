@@ -51,7 +51,10 @@ export const LOCK_STALE_MS = 10 * 60 * 1_000;
 const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
 const WIN_CMD_SHIM_RE = /\.(?:cmd|bat)$/i;
 const VALID_AGY_MODES = new Set(["accept-edits", "auto", "plan"]);
+const VALID_HARNESSES = new Set(["agy", "omp"]);
 const PRINT_TIMEOUT_RE = /^(?:0|(?:\d+(?:ms|s|m|h))+)$/;
+const OMP_MAX_TIME_RE = /^(?:[1-9]\d*(?:\.\d+)?|\d*\.\d*[1-9]\d*)(?:[smh])?$/;
+const OMP_ONLY_MCP_RE = /^[a-zA-Z0-9._,-]+$/;
 const HERDR_IDLE_STATUSES = new Set(["idle", "done"]);
 const HERDR_BUSY_STATUSES = new Set(["working", "blocked"]);
 
@@ -96,10 +99,16 @@ export function parseWatcherArgs(argv = process.argv.slice(2)) {
     cwd: "",
     configPath: "",
     mode: "notify",
+    harness: "agy",
+    invalidHarness: "",
     webhookEnv: "",
     agyBin: "agy",
     agyMode: "",
     printTimeout: "",
+    ompBin: "omp",
+    ompOnlyMcp: "agent-mail",
+    ompMaxTime: "",
+    ompAutoApprove: false,
     herdrBin: "herdr",
     herdrPane: "",
     herdrSubmit: false,
@@ -142,6 +151,8 @@ export function parseWatcherArgs(argv = process.argv.slice(2)) {
       opts.herdrSubmit = false;
     } else if (arg === "--herdr-fallback-notify") {
       opts.herdrFallbackNotify = true;
+    } else if (arg === "--omp-auto-approve") {
+      opts.ompAutoApprove = true;
     } else if (arg === "--cwd" && tokens[i + 1]) {
       opts.cwd = tokens[++i];
     } else if (arg === "--config" && tokens[i + 1]) {
@@ -149,6 +160,14 @@ export function parseWatcherArgs(argv = process.argv.slice(2)) {
     } else if (arg === "--mode" && tokens[i + 1]) {
       const m = String(tokens[++i]).trim().toLowerCase();
       opts.mode = m === "dispatch" ? "dispatch" : m === "herdr" ? "herdr" : "notify";
+    } else if (arg === "--harness" && tokens[i + 1]) {
+      const h = String(tokens[++i]).trim().toLowerCase();
+      if (VALID_HARNESSES.has(h)) {
+        opts.harness = h;
+        opts.invalidHarness = "";
+      } else {
+        opts.invalidHarness = h;
+      }
     } else if (arg === "--webhook-env" && tokens[i + 1]) {
       opts.webhookEnv = tokens[++i];
     } else if (arg === "--agy-bin" && tokens[i + 1]) {
@@ -159,6 +178,18 @@ export function parseWatcherArgs(argv = process.argv.slice(2)) {
     } else if (arg === "--print-timeout" && tokens[i + 1]) {
       const val = String(tokens[++i]).trim();
       if (PRINT_TIMEOUT_RE.test(val)) opts.printTimeout = val;
+    } else if (arg === "--omp-bin" && tokens[i + 1]) {
+      opts.ompBin = tokens[++i];
+    } else if (arg === "--omp-only-mcp" && tokens[i + 1]) {
+      const val = String(tokens[++i]).trim();
+      if (val.toLowerCase() === "none") {
+        opts.ompOnlyMcp = "";
+      } else if (OMP_ONLY_MCP_RE.test(val)) {
+        opts.ompOnlyMcp = val;
+      }
+    } else if (arg === "--omp-max-time" && tokens[i + 1]) {
+      const val = String(tokens[++i]).trim();
+      if (OMP_MAX_TIME_RE.test(val)) opts.ompMaxTime = val;
     } else if (arg === "--herdr-bin" && tokens[i + 1]) {
       opts.herdrBin = tokens[++i];
     } else if (arg === "--herdr-pane" && tokens[i + 1]) {
@@ -352,13 +383,31 @@ export function buildDispatchPrompt(config, messages) {
 }
 
 /**
- * Build safe non-interpolated argv for `--mode dispatch`.
+ * Build safe non-interpolated argv for `--mode dispatch` across `agy` and `omp` harnesses.
  * @param {{ hubProject: string, agent: string }} config
  * @param {Array<Record<string, any>>} messages
- * @param {{ agyMode?: string, printTimeout?: string }} [opts]
+ * @param {{ harness?: string, agyMode?: string, printTimeout?: string, ompOnlyMcp?: string, ompMaxTime?: string, ompAutoApprove?: boolean }} [opts]
  * @returns {string[]}
  */
 export function buildDispatchArgv(config, messages, opts = {}) {
+  const prompt = buildDispatchPrompt(config, messages);
+  if (opts.harness === "omp") {
+    const argv = ["-p"];
+    const onlyMcp = String(opts.ompOnlyMcp ?? "agent-mail").trim();
+    if (onlyMcp && onlyMcp.toLowerCase() !== "none" && OMP_ONLY_MCP_RE.test(onlyMcp)) {
+      argv.push("--only-mcp", onlyMcp);
+    }
+    const maxTime = String(opts.ompMaxTime || opts.printTimeout || "").trim();
+    if (maxTime && OMP_MAX_TIME_RE.test(maxTime)) {
+      argv.push("--max-time", maxTime);
+    }
+    if (opts.ompAutoApprove === true) {
+      argv.push("--auto-approve");
+    }
+    argv.push(prompt);
+    return argv;
+  }
+
   const argv = [];
   if (opts.agyMode && VALID_AGY_MODES.has(opts.agyMode)) {
     argv.push("--mode", opts.agyMode);
@@ -366,7 +415,7 @@ export function buildDispatchArgv(config, messages, opts = {}) {
   if (opts.printTimeout && PRINT_TIMEOUT_RE.test(opts.printTimeout)) {
     argv.push("--print-timeout", opts.printTimeout);
   }
-  argv.push("--prompt", buildDispatchPrompt(config, messages));
+  argv.push("--prompt", prompt);
   return argv;
 }
 
@@ -696,6 +745,19 @@ async function emitNotifyResult({ config, fresh, prev, seenList, prevDispatches,
  * @param {{ homeDir?: string, fetchImpl?: typeof fetch, spawnImpl?: typeof spawnSync, nowMs?: () => number, platform?: string }} [deps]
  */
 export async function runWatcherOnce(opts, env = process.env, deps = {}) {
+  if (opts.invalidHarness) {
+    return {
+      silent: false,
+      status: "invalid_args",
+      output: {
+        event: "agent_mail_invalid_args",
+        reason: "unsupported_harness",
+        harness: opts.invalidHarness,
+        supported: [...VALID_HARNESSES],
+      },
+      exitCode: 2,
+    };
+  }
   const cwd = opts.cwd ? path.resolve(opts.cwd) : process.cwd();
   const platform = deps.platform ?? process.platform;
   const config = loadAgentMailConfig({
@@ -917,15 +979,17 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
     });
     if (rl.limited) return rl.result;
 
-    if (platform === "win32" && WIN_CMD_SHIM_RE.test(opts.agyBin)) {
+    const dispatchBin = opts.harness === "omp" ? opts.ompBin : opts.agyBin;
+    if (platform === "win32" && WIN_CMD_SHIM_RE.test(dispatchBin)) {
       return {
         silent: false,
         status: "dispatch_failed",
         output: {
           event: "agent_mail_dispatch_failed",
           reason: "unsupported_cmd_shim",
-          bin: opts.agyBin,
-          hint: "Pass an .exe binary path to --agy-bin on Windows (cmd/bat shims are blocked under shell: false).",
+          harness: opts.harness,
+          bin: dispatchBin,
+          hint: "Pass an .exe binary path to --agy-bin/--omp-bin on Windows (cmd/bat shims are blocked under shell: false).",
           messages: summaries,
         },
         exitCode: 1,
@@ -933,8 +997,12 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
     }
 
     const argv = buildDispatchArgv(config, fresh, {
+      harness: opts.harness,
       agyMode: opts.agyMode,
       printTimeout: opts.printTimeout,
+      ompOnlyMcp: opts.ompOnlyMcp,
+      ompMaxTime: opts.ompMaxTime,
+      ompAutoApprove: opts.ompAutoApprove,
     });
     if (opts.dryRun) {
       return {
@@ -942,7 +1010,8 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
         status: "dry_run_dispatch",
         output: {
           event: "agent_mail_dispatch_dry_run",
-          bin: opts.agyBin,
+          harness: opts.harness,
+          bin: dispatchBin,
           cwd,
           worktree: opts.worktree,
           argv,
@@ -988,7 +1057,7 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
       lastDispatchTs: now,
     });
 
-    const run = execSyncSafe(spawnImpl, opts.agyBin, argv, execCwd, opts.dispatchTimeoutMs);
+    const run = execSyncSafe(spawnImpl, dispatchBin, argv, execCwd, opts.dispatchTimeoutMs);
 
     const failed = Boolean(run.error || run.status !== 0 || run.signal);
     let worktreeCleaned = null;
@@ -1008,7 +1077,8 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
 
     const output = {
       event: failed ? "agent_mail_dispatch_failed" : "agent_mail_dispatched",
-      bin: opts.agyBin,
+      harness: opts.harness,
+      bin: dispatchBin,
       cwd: execCwd,
       exitStatus: run.status ?? null,
       signal: run.signal ?? null,
@@ -1051,15 +1121,20 @@ function printHelp() {
       "  --cwd <dir>                    Workspace directory for config/worktree lookup",
       "  --config <file>                Explicit agent-mail.json config path",
       "  --mode <notify|herdr|dispatch> notify (default), herdr (supervised), or dispatch",
+      "  --harness <agy|omp>            Dispatch CLI harness (default: agy)",
       "  --herdr-bin <bin>              Herdr CLI binary (default: herdr)",
       "  --herdr-pane <paneId>          Explicit Herdr pane ID (e.g. w1:p1)",
       "  --herdr-stage                  In herdr mode, stage prompt without submitting (default)",
       "  --herdr-submit                 In herdr mode, submit via herdr agent prompt",
       "  --herdr-fallback-notify        In herdr mode, fall back to notify if no idle pane",
       "  --webhook-env <ENV_VAR>        Env var holding optional HTTP(S) webhook URL",
-      "  --agy-bin <bin>                Executable for --mode dispatch (default: agy)",
+      "  --agy-bin <bin>                Executable for --harness agy dispatch (default: agy)",
       "  --agy-mode <mode>              Pass --mode <accept-edits|auto|plan> to agy",
       "  --print-timeout <duration>     Pass --print-timeout <duration> (e.g. 45m) to agy",
+      "  --omp-bin <bin>                Executable for --harness omp dispatch (default: omp)",
+      "  --omp-only-mcp <csv|none>      Pass --only-mcp <names> to omp (default: agent-mail)",
+      "  --omp-max-time <duration>      Pass --max-time <duration> (e.g. 45m, 600) to omp",
+      "  --omp-auto-approve             Pass --auto-approve to omp (opt-in)",
       "  --worktree                     Run dispatch inside an isolated detached git worktree",
       "  --allow-from <a,b>             Only trigger herdr-submit/dispatch from listed senders",
       "  --require-tag <tag>            Require subject/first-line tag (e.g. [GO])",

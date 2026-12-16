@@ -1,0 +1,26 @@
+{
+  "name": "agy-agent-mail",
+  "version": "1.2.0",
+  "description": "Zero-dependency cross-platform Antigravity (agy) and oh-my-pi (omp) plugin for mcp_agent_mail_rust.",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "homepage": "https://github.com/rager306/agy-agent-mail",
+  "repository": "https://github.com/rager306/agy-agent-mail",
+  "omp": {
+    "extensions": [
+      "./extensions/omp-agent-mail.mjs"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/omp-agent-mail.mjs"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  }
+}

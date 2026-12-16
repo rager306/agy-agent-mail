@@ -1,0 +1,22 @@
+{
+  "name": "agy-agent-mail",
+  "owner": {
+    "name": "Aleksei Podolinnyi"
+  },
+  "metadata": {
+    "description": "Cross-platform mcp_agent_mail_rust extension, hooks, /agent-mail skill, and silent watcher for Antigravity and oh-my-pi"
+  },
+  "plugins": [
+    {
+      "name": "agy-agent-mail",
+      "description": "Zero-dependency mcp_agent_mail_rust lifecycle guards, /agent-mail skill, and zero-LLM watcher for oh-my-pi and Antigravity",
+      "version": "1.2.0",
+      "author": {
+        "name": "Aleksei Podolinnyi"
+      },
+      "homepage": "https://github.com/rager306/agy-agent-mail",
+      "tags": ["agent-mail", "mcp", "multi-agent", "coordination", "cross-platform"],
+      "source": "./"
+    }
+  ]
+}

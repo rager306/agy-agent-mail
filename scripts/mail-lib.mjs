@@ -154,6 +154,22 @@ export function resolveGeminiHome(opts = {}) {
 }
 
 /**
+ * Resolve the oh-my-pi / Pi agent config directory (`~/.omp/agent`), honoring
+ * `PI_CODING_AGENT_DIR` and `PI_CONFIG_DIR`.
+ * @param {{ env?: NodeJS.ProcessEnv, homeDir?: string }} [opts]
+ * @returns {string}
+ */
+export function resolveOmpAgentDir(opts = {}) {
+  const env = opts.env ?? process.env;
+  const agentDirOverride = String(env.PI_CODING_AGENT_DIR || "").trim();
+  if (agentDirOverride) return path.resolve(agentDirOverride);
+  const cfgOverride = String(env.PI_CONFIG_DIR || "").trim();
+  if (cfgOverride) return path.join(path.resolve(cfgOverride), "agent");
+  const home = opts.homeDir ?? (env.HOME || env.USERPROFILE || os.homedir());
+  return path.join(home, ".omp", "agent");
+}
+
+/**
  * Resolve portable writable state/watcher directories across Linux, WSL, and Windows.
  * Never hardcodes OS-specific paths.
  * @param {NodeJS.ProcessEnv} [env]
@@ -643,9 +659,14 @@ export function loadAgentMailConfig(opts = {}) {
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
   const defaultTimeoutMs = opts.defaultTimeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS;
-  const globalConfigPath = path.join(resolveGeminiHome({ env, homeDir: opts.homeDir }), "config", "agent-mail.json");
-  const globalRaw = readJsonFileSafe(globalConfigPath);
-  const globalObj = globalRaw && typeof globalRaw === "object" && !Array.isArray(globalRaw) ? globalRaw : null;
+  const geminiGlobalPath = path.join(resolveGeminiHome({ env, homeDir: opts.homeDir }), "config", "agent-mail.json");
+  const ompGlobalPath = path.join(resolveOmpAgentDir({ env, homeDir: opts.homeDir }), "agent-mail.json");
+  const geminiRaw = readJsonFileSafe(geminiGlobalPath);
+  const hasGeminiGlobal = Boolean(geminiRaw && typeof geminiRaw === "object" && !Array.isArray(geminiRaw));
+  const ompRaw = hasGeminiGlobal ? null : readJsonFileSafe(ompGlobalPath);
+  const hasOmpGlobal = Boolean(ompRaw && typeof ompRaw === "object" && !Array.isArray(ompRaw));
+  const globalConfigPath = hasGeminiGlobal ? geminiGlobalPath : hasOmpGlobal ? ompGlobalPath : geminiGlobalPath;
+  const globalObj = hasGeminiGlobal ? geminiRaw : hasOmpGlobal ? ompRaw : null;
 
   const candidates = collectWorkspaceCandidates(opts.payload, { cwd: opts.cwd, platform });
 

@@ -7,6 +7,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import ompAgentMailExtension, { createOmpAgentMailHandlers } from "../extensions/omp-agent-mail.mjs";
 import { handlePreInvocation, handleStop } from "../scripts/inbox-guard.mjs";
 import {
   buildActionableSignature,
@@ -77,7 +78,19 @@ describe("plugin manifest, hooks.json, and skill contract", () => {
 
     const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
     assert.equal(manifest.name, "agy-agent-mail");
-    assert.equal(manifest.version, "1.1.0");
+    assert.equal(manifest.version, "1.2.0");
+
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
+    assert.equal(pkg.version, manifest.version);
+    assert.deepEqual(pkg.omp.extensions, ["./extensions/omp-agent-mail.mjs"]);
+    assert.deepEqual(pkg.omp.skills, ["./skills"]);
+    assert.deepEqual(pkg.pi, pkg.omp);
+
+    const marketplace = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, ".omp-plugin", "marketplace.json"), "utf8"));
+    assert.equal(marketplace.plugins[0].name, "agy-agent-mail");
+    assert.equal(marketplace.plugins[0].version, manifest.version);
+    assert.equal(marketplace.plugins[0].source, "./");
+    assert.equal(fs.existsSync(path.join(REPO_ROOT, "extensions", "omp-agent-mail.mjs")), true);
 
     const hooks = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "hooks.json"), "utf8"));
     const group = hooks["agy-agent-mail-lifecycle"];
@@ -1297,6 +1310,276 @@ describe("silent mail-watcher CLI", () => {
       assert.ok(sendCall);
       assert.deepEqual(sendCall.args.to, ["hub-coord"]);
       assert.match(sendCall.args.subject, /\[FAILED\]/);
+    } finally {
+      await srv.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports --harness omp dispatch argv and --omp-only-mcp / --omp-max-time / --omp-auto-approve", async () => {
+    const tmp = makeTmpDir();
+    const messages = [
+      { id: 77, from: "hub-coord", subject: "[GO] Run in OMP", importance: "high", ack_required: true },
+    ];
+    const srv = await startMockMcpServer((_req, res, json) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: json.id,
+          result: { content: [{ type: "text", text: JSON.stringify(messages) }] },
+        }),
+      );
+    });
+
+    try {
+      const repoDir = path.join(tmp, "repo");
+      const dataDir = path.join(tmp, "data");
+      fs.mkdirSync(path.join(repoDir, ".agents"), { recursive: true });
+      fs.writeFileSync(
+        path.join(repoDir, ".agents", "agent-mail.json"),
+        JSON.stringify({
+          serverUrl: srv.url,
+          hubProject: "/workspace/hub",
+          agent: "worker-omp",
+          enabled: true,
+        }),
+      );
+      const env = { PLUGIN_DATA: dataDir, GEMINI_HOME: path.join(tmp, ".gemini") };
+
+      const opts = parseWatcherArgs([
+        "--cwd",
+        repoDir,
+        "--mode",
+        "dispatch",
+        "--harness",
+        "omp",
+        "--omp-bin",
+        "omp-custom",
+        "--omp-only-mcp",
+        "agent-mail,2brain",
+        "--omp-max-time",
+        "30m",
+        "--omp-auto-approve",
+        "--cooldown-ms",
+        "0",
+      ]);
+      assert.equal(opts.harness, "omp");
+      assert.equal(opts.ompBin, "omp-custom");
+      assert.equal(opts.ompOnlyMcp, "agent-mail,2brain");
+      assert.equal(opts.ompMaxTime, "30m");
+      assert.equal(opts.ompAutoApprove, true);
+
+      let spawnedCall = null;
+      const spawnImpl = (bin, argv, spawnOpts) => {
+        spawnedCall = { bin, argv, spawnOpts };
+        return { status: 0, signal: null, error: null, stdout: "ok", stderr: "" };
+      };
+
+      const res = await runWatcherOnce(opts, env, { homeDir: tmp, spawnImpl });
+      assert.equal(res.status, "dispatched");
+      assert.equal(res.output.harness, "omp");
+      assert.equal(res.output.bin, "omp-custom");
+      assert.ok(spawnedCall);
+      assert.equal(spawnedCall.bin, "omp-custom");
+      assert.equal(spawnedCall.spawnOpts.shell, false);
+      assert.deepEqual(spawnedCall.argv.slice(0, 6), [
+        "-p",
+        "--only-mcp",
+        "agent-mail,2brain",
+        "--max-time",
+        "30m",
+        "--auto-approve",
+      ]);
+      assert.match(spawnedCall.argv[6], /#77/);
+
+      // `--omp-only-mcp none` omits `--only-mcp`; invalid omp durations (`500ms`, `1h30m`, `00`) are rejected
+      const noMcpOpts = parseWatcherArgs(["--harness", "omp", "--omp-only-mcp", "none", "--omp-max-time", "500ms"]);
+      assert.equal(noMcpOpts.ompMaxTime, "");
+      const noMcpArgv = buildDispatchArgv({ hubProject: "/workspace/hub", agent: "worker-omp" }, messages, {
+        harness: "omp",
+        ompOnlyMcp: noMcpOpts.ompOnlyMcp,
+        printTimeout: "1h30m",
+      });
+      assert.equal(noMcpArgv[0], "-p");
+      assert.equal(noMcpArgv.includes("--only-mcp"), false);
+      assert.equal(noMcpArgv.includes("--max-time"), false);
+      assert.equal(noMcpArgv.includes("--auto-approve"), false);
+      const zeroArgv = buildDispatchArgv({ hubProject: "/workspace/hub", agent: "worker-omp" }, messages, {
+        harness: "omp",
+        ompMaxTime: "00",
+      });
+      assert.equal(zeroArgv.includes("--max-time"), false);
+      const floatArgv = buildDispatchArgv({ hubProject: "/workspace/hub", agent: "worker-omp" }, messages, {
+        harness: "omp",
+        ompMaxTime: "1.5h",
+      });
+      assert.deepEqual(floatArgv.slice(3, 5), ["--max-time", "1.5h"]);
+
+      // Unknown `--harness` fails closed with exitCode 2 instead of silently running agy
+      const badHarnessOpts = parseWatcherArgs(["--cwd", repoDir, "--mode", "dispatch", "--harness", "unknown-cli"]);
+      const badHarnessRes = await runWatcherOnce(badHarnessOpts, env, { homeDir: tmp, spawnImpl });
+      assert.equal(badHarnessRes.status, "invalid_args");
+      assert.equal(badHarnessRes.exitCode, 2);
+      assert.equal(badHarnessRes.output.reason, "unsupported_harness");
+    } finally {
+      await srv.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("oh-my-pi (omp) extension and global ~/.omp fallback config", () => {
+  it("loads fallback ~/.omp/agent/agent-mail.json when ~/.gemini config is absent", () => {
+    const tmp = makeTmpDir();
+    try {
+      const ompAgentDir = path.join(tmp, ".omp", "agent");
+      const repoDir = path.join(tmp, "work", "service-omp");
+      fs.mkdirSync(ompAgentDir, { recursive: true });
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ompAgentDir, "agent-mail.json"),
+        JSON.stringify({
+          serverUrl: "http://127.0.0.1:8765/mcp/",
+          hubProject: "/workspace/hub",
+          workspaces: {
+            [repoDir]: { agent: "omp-worker" },
+          },
+        }),
+      );
+
+      const cfg = loadAgentMailConfig({
+        cwd: repoDir,
+        env: { GEMINI_HOME: path.join(tmp, ".gemini"), PI_CODING_AGENT_DIR: ompAgentDir },
+        homeDir: tmp,
+      });
+      assert.equal(cfg.configured, true);
+      assert.equal(cfg.agent, "omp-worker");
+      assert.equal(cfg.sourcePath, path.join(ompAgentDir, "agent-mail.json"));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("registers OMP lifecycle events and handles session_start, before_agent_start, session_stop, mcp_notification, and session_switch", async () => {
+    const tmp = makeTmpDir();
+    let messages = [{ id: 90, from: "coord", subject: "Initial contract", importance: "high", ack_required: true }];
+    const srv = await startMockMcpServer((_req, res, json) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: json.id,
+          result: { content: [{ type: "text", text: JSON.stringify(messages) }] },
+        }),
+      );
+    });
+
+    try {
+      const repoDir = path.join(tmp, "repo");
+      fs.mkdirSync(path.join(repoDir, ".agents"), { recursive: true });
+      fs.writeFileSync(
+        path.join(repoDir, ".agents", "agent-mail.json"),
+        JSON.stringify({
+          serverUrl: srv.url,
+          hubProject: "/workspace/hub",
+          agent: "omp-agent",
+          pollIntervalMs: 60_000,
+          enabled: true,
+        }),
+      );
+
+      // Default export registers expected event handlers
+      const registered = [];
+      ompAgentMailExtension({ on: (name, fn) => registered.push({ name, fn }) });
+      assert.deepEqual(
+        registered.map((r) => r.name),
+        ["session_start", "before_agent_start", "session_stop", "mcp_notification", "session_switch"],
+      );
+
+      let now = 1_700_000_000_000;
+      const statusUpdates = [];
+      const notifications = [];
+      const ctx = {
+        cwd: repoDir,
+        ui: {
+          setStatus: (key, text) => statusUpdates.push({ key, text }),
+          notify: (msg, level) => notifications.push({ msg, level }),
+        },
+      };
+
+      const handlers = createOmpAgentMailHandlers({
+        env: { GEMINI_HOME: path.join(tmp, ".gemini") },
+        homeDir: tmp,
+        nowMs: () => now,
+      });
+
+      // 1. session_start sets status bar, notifies, and queues Turn-1 summary
+      await handlers.onSessionStart({}, ctx);
+      assert.equal(statusUpdates[statusUpdates.length - 1].text, "mail: 1u/1ack");
+      assert.equal(notifications.length, 1);
+      assert.equal(notifications[0].level, "warning");
+
+      // 2. First before_agent_start injects queued session summary once
+      const turn1 = await handlers.onBeforeAgentStart({}, ctx);
+      assert.equal(turn1?.message?.customType, "agy-agent-mail");
+      assert.match(turn1?.message?.content, /#90/);
+
+      // 3. Second before_agent_start within cooldown returns undefined (no redundant fetch/injection)
+      now += 10_000;
+      const turn2 = await handlers.onBeforeAgentStart({}, ctx);
+      assert.equal(turn2, undefined);
+
+      // 4. After cooldown with a new high-priority message -> injects delta once
+      messages = [
+        ...messages,
+        { id: 91, from: "coord", subject: "Urgent follow-up", importance: "urgent", ack_required: true },
+      ];
+      now += 65_000;
+      const turn3 = await handlers.onBeforeAgentStart({}, ctx);
+      assert.equal(turn3?.message?.customType, "agy-agent-mail");
+      assert.match(turn3?.message?.content, /#91/);
+      assert.equal(statusUpdates[statusUpdates.length - 1].text, "mail: 2u/2ack");
+
+      // 5. session_stop blocks once per unacked signature, then passes on repeat
+      const stop1 = await handlers.onSessionStop({}, ctx);
+      assert.equal(stop1?.decision, "block");
+      assert.match(stop1?.reason, /#90/);
+      const stop2 = await handlers.onSessionStop({}, ctx);
+      assert.equal(stop2, undefined);
+
+      // 6. mcp_notification from agent-mail refreshes status bar; non-matching server is ignored
+      const prevUpdates = statusUpdates.length;
+      await handlers.onMcpNotification({ server: "other-mcp" }, ctx);
+      assert.equal(statusUpdates.length, prevUpdates);
+
+      messages = [
+        {
+          id: 90,
+          from: "coord",
+          subject: "Initial contract",
+          importance: "high",
+          read_ts: "2026-12-16",
+          ack_required: true,
+          ack_ts: "2026-12-16",
+        },
+      ];
+      now += 10_000;
+      await handlers.onMcpNotification({ server: "agent-mail" }, ctx);
+      assert.equal(statusUpdates[statusUpdates.length - 1].text, undefined);
+
+      // 7. session_switch clears persisted signatures and status bar; unconfigured workspace clears status bar
+      statusUpdates.length = 0;
+      handlers.onSessionSwitch({}, ctx);
+      assert.equal(handlers.state.lastPreSignature, "");
+      assert.equal(handlers.state.lastStopSignature, "");
+      assert.equal(statusUpdates[statusUpdates.length - 1].text, undefined);
+
+      const unconfiguredDir = path.join(tmp, "unconfigured");
+      fs.mkdirSync(unconfiguredDir, { recursive: true });
+      statusUpdates.length = 0;
+      await handlers.onSessionStart({}, { cwd: unconfiguredDir, ui: ctx.ui });
+      assert.equal(statusUpdates[statusUpdates.length - 1].text, undefined);
     } finally {
       await srv.close();
       fs.rmSync(tmp, { recursive: true, force: true });
