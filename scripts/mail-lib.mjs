@@ -170,11 +170,95 @@ export function resolveOmpAgentDir(opts = {}) {
 }
 
 const VALID_DECISION_ENV_NAME_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+const MAX_ENV_FILE_BYTES = 64 * 1024;
+
+function resolveHomeFilePath(rawPath, homeDir) {
+  if (typeof rawPath !== "string") return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed === "~") return null;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    if (!homeDir) return null;
+    return path.resolve(homeDir, trimmed.slice(2));
+  }
+  if (!path.isAbsolute(trimmed)) return null;
+  return path.resolve(trimmed);
+}
+
+function parseEnvFileValue(rawVal) {
+  const trimmed = rawVal.trim();
+  if (!trimmed || trimmed.startsWith("#")) return "";
+  if (trimmed.startsWith("'")) {
+    const end = trimmed.indexOf("'", 1);
+    return end >= 1 ? trimmed.slice(1, end).trim() : trimmed.slice(1).trim();
+  }
+  if (trimmed.startsWith('"')) {
+    let out = "";
+    let escaped = false;
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        break;
+      } else {
+        out += ch;
+      }
+    }
+    return out.trim();
+  }
+  return trimmed.replace(/\s+#.*$/, "").trim();
+}
+
+export function readEnvVarFromFile(rawPath, varName, homeDir) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) {
+    return { value: "", path: null, status: "unset", mode: null };
+  }
+  const resolved = resolveHomeFilePath(rawPath, homeDir);
+  if (!resolved) {
+    return { value: "", path: null, status: "invalid_path", mode: null };
+  }
+  let st;
+  try {
+    st = fs.statSync(resolved);
+  } catch (err) {
+    return {
+      value: "",
+      path: resolved,
+      status: err?.code === "ENOENT" ? "missing" : "unreadable",
+      mode: null,
+    };
+  }
+  if (!st.isFile() || st.size > MAX_ENV_FILE_BYTES) {
+    return { value: "", path: resolved, status: "unreadable", mode: st.mode };
+  }
+  let text;
+  try {
+    text = stripBom(fs.readFileSync(resolved, "utf8"));
+  } catch {
+    return { value: "", path: resolved, status: "unreadable", mode: st.mode };
+  }
+  let found = "";
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+    if (!m || m[1] !== varName) continue;
+    found = parseEnvFileValue(m[2]);
+  }
+  return {
+    value: found,
+    path: resolved,
+    status: found ? "loaded" : "not_found_in_file",
+    mode: st.mode,
+  };
+}
 
 /**
  * Load non-secret shared Decision API config from `<GEMINI_HOME>/config/decision.json`
  * (falling back to `<OMP_AGENT_DIR>/decision.json`). Refuses literal `apiKey` fields;
- * secrets are read exclusively from `env[apiKeyEnv]`.
+ * secrets are read from `env[apiKeyEnv]` with optional fallback to `apiKeyEnvFile`
+ * (an absolute or `~/...` env file declared only in user-global config).
  * @param {{ env?: NodeJS.ProcessEnv, homeDir?: string }} [opts]
  */
 export function loadSharedDecisionConfig(opts = {}) {
@@ -199,7 +283,22 @@ export function loadSharedDecisionConfig(opts = {}) {
   const literalApiKeyIgnored = Boolean(raw && ("apiKey" in raw || "api_key" in raw));
   const rawEnvName = typeof raw?.apiKeyEnv === "string" ? raw.apiKeyEnv.trim() : "";
   const apiKeyEnv = VALID_DECISION_ENV_NAME_RE.test(rawEnvName) ? rawEnvName : "GEMINI_API_KEY";
-  const apiKey = typeof env?.[apiKeyEnv] === "string" ? env[apiKeyEnv].trim() : "";
+  const rawApiKeyEnvFile = typeof raw?.apiKeyEnvFile === "string" ? raw.apiKeyEnvFile.trim() : "";
+  const envApiKey = typeof env?.[apiKeyEnv] === "string" ? env[apiKeyEnv].trim() : "";
+
+  let apiKey = envApiKey;
+  let apiKeySource = envApiKey ? "env" : "none";
+  let apiKeyEnvFile = rawApiKeyEnvFile ? resolveHomeFilePath(rawApiKeyEnvFile, home) : null;
+  let apiKeyEnvFileStatus = rawApiKeyEnvFile ? (apiKeyEnvFile ? "skipped" : "invalid_path") : "unset";
+  if (!apiKey && rawApiKeyEnvFile) {
+    const fileRes = readEnvVarFromFile(rawApiKeyEnvFile, apiKeyEnv, home);
+    apiKeyEnvFile = fileRes.path;
+    apiKeyEnvFileStatus = fileRes.status;
+    if (fileRes.value) {
+      apiKey = fileRes.value;
+      apiKeySource = "env_file";
+    }
+  }
 
   const envModel = String(env?.AGY_DECISION_MODEL || env?.GEMINI_DECISION_MODEL || "").trim();
   const cfgModel = typeof raw?.model === "string" ? raw.model.trim() : "";
@@ -214,6 +313,10 @@ export function loadSharedDecisionConfig(opts = {}) {
     enabled: typeof raw?.enabled === "boolean" ? raw.enabled : undefined,
     model,
     apiKeyEnv,
+    rawApiKeyEnvFile,
+    apiKeyEnvFile,
+    apiKeyEnvFileStatus,
+    apiKeySource,
     apiKey,
     hasApiKey: apiKey.length > 0,
     timeoutMs,

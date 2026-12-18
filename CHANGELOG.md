@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.1
+
+- **Optional `apiKeyEnvFile` fallback in shared `decision.json` (`scripts/mail-lib.mjs`):** `loadSharedDecisionConfig()` now supports an optional user-global `"apiKeyEnvFile"` path (absolute or `~/...`, rejecting relative paths, safe no-eval `.env`/`export KEY=...` parser) when `env[apiKeyEnv]` is unset in non-login daemon or watcher environments; explicit process environment variables always take precedence and literal `apiKey` fields remain ignored.
+
 ## 1.3.0
 
 - **Opt-in `gemini-decision-2` watcher triage (`scripts/mail-decision.mjs`, `scripts/mail-watcher.mjs`):**

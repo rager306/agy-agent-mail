@@ -2036,6 +2036,50 @@ describe("v1.3.0 opt-in gemini-decision-2 watcher triage (--decision-triage)", (
         spawnImpl: mockSpawn,
       });
       assert.equal(rNoConf.status, "dispatched", "Missing routeConfidence must not auto-downgrade");
+
+      // 9. v1.3.1: apiKeyEnvFile fallback in decision.json authenticates watcher triage when env var is unset
+      const envFileDir = path.join(tmp, ".config", "env");
+      fs.mkdirSync(envFileDir, { recursive: true });
+      fs.mkdirSync(path.join(tmp, ".gemini", "config"), { recursive: true });
+      fs.writeFileSync(path.join(envFileDir, "secrets.env"), 'export GEMINI_API_KEY="mail-file-key"\n', {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      fs.writeFileSync(
+        path.join(tmp, ".gemini", "config", "decision.json"),
+        JSON.stringify({
+          enabled: true,
+          model: "gemini-decision-2",
+          apiKeyEnv: "GEMINI_API_KEY",
+          apiKeyEnvFile: "~/.config/env/secrets.env",
+          mailWatcher: { enabled: true },
+        }),
+        "utf8",
+      );
+      messages = [{ id: 502, from: "hub-coord", subject: "[GO] Via env file", importance: "high", ack_required: true }];
+      let seenMailKey = "";
+      const envNoKey = { PLUGIN_DATA: path.join(tmp, "data-envfile"), GEMINI_HOME: path.join(tmp, ".gemini") };
+      const rEnvFile = await runWatcherOnce(baseOpts, envNoKey, {
+        homeDir: tmp,
+        decisionFetchImpl: async (_url, init) => {
+          seenMailKey = init.headers["x-goog-api-key"];
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                answers: {
+                  inj_502: { type: "noul", noul: 0.01, confidence: 0.99 },
+                  route_502: { type: "choice", choice: "dispatch_worker", confidence: 0.95 },
+                  urg_502: { type: "score", score: 0.85, confidence: 0.92 },
+                },
+              }),
+          };
+        },
+        spawnImpl: mockSpawn,
+      });
+      assert.equal(seenMailKey, "mail-file-key");
+      assert.equal(rEnvFile.status, "dispatched");
     } finally {
       await srv.close();
       fs.rmSync(tmp, { recursive: true, force: true });
