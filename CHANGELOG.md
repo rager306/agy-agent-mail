@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+
+- **OMP subagent isolation (`extensions/omp-agent-mail.mjs`):** Guarded all five OMP extension handlers (`session_start`, `before_agent_start`, `session_stop`, `mcp_notification`, `session_switch`) to exit immediately when `ctx?.agent?.kind === "sub"` (or `"subagent"` / `ctx?.isSubagent === true`), preventing spawned OMP subagents (`scout`, `reviewer`, `task`) from triggering redundant `fetch_inbox` polls, clobbering the parent UI status bar, or hitting `session_stop` ACK blocks.
+
 ## 1.2.0
 
 - **Native `oh-my-pi` (`omp`) / Pi support in the same repository:**

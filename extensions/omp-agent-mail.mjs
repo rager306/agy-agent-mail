@@ -31,6 +31,13 @@ const STATUS_KEY = "agent-mail";
 const CUSTOM_MSG_TYPE = "agy-agent-mail";
 const MIN_NOTIFICATION_REFRESH_MS = 5_000;
 
+function isSubagentContext(ctx) {
+  const kind = String(ctx?.agent?.kind || "")
+    .trim()
+    .toLowerCase();
+  return kind === "sub" || kind === "subagent" || ctx?.isSubagent === true;
+}
+
 function formatStatusText(classified) {
   const unread = classified?.unread?.length ?? 0;
   const unacked = classified?.unacked?.length ?? 0;
@@ -99,6 +106,7 @@ export function createOmpAgentMailHandlers(deps = {}) {
   }
 
   async function onSessionStart(_event, ctx) {
+    if (isSubagentContext(ctx)) return;
     try {
       resetState();
       const epoch = state.epoch;
@@ -137,6 +145,7 @@ export function createOmpAgentMailHandlers(deps = {}) {
   }
 
   async function onBeforeAgentStart(_event, ctx) {
+    if (isSubagentContext(ctx)) return;
     try {
       if (state.pendingSessionSummary) {
         const summary = state.pendingSessionSummary;
@@ -193,6 +202,7 @@ export function createOmpAgentMailHandlers(deps = {}) {
   }
 
   async function onSessionStop(_event, ctx) {
+    if (isSubagentContext(ctx)) return;
     try {
       const config = resolveConfig(ctx);
       if (!config.configured) return;
@@ -224,6 +234,7 @@ export function createOmpAgentMailHandlers(deps = {}) {
   }
 
   async function onMcpNotification(event, ctx) {
+    if (isSubagentContext(ctx)) return;
     try {
       const server = String(event?.server || "").toLowerCase();
       if (!server.includes("agent-mail")) return;
@@ -260,6 +271,7 @@ export function createOmpAgentMailHandlers(deps = {}) {
   }
 
   function onSessionSwitch(_event, ctx) {
+    if (isSubagentContext(ctx)) return;
     resetState();
     updateStatusBar(ctx, null);
   }

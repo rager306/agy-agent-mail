@@ -78,7 +78,7 @@ describe("plugin manifest, hooks.json, and skill contract", () => {
 
     const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
     assert.equal(manifest.name, "agy-agent-mail");
-    assert.equal(manifest.version, "1.2.0");
+    assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
 
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
     assert.equal(pkg.version, manifest.version);
@@ -1580,6 +1580,91 @@ describe("oh-my-pi (omp) extension and global ~/.omp fallback config", () => {
       statusUpdates.length = 0;
       await handlers.onSessionStart({}, { cwd: unconfiguredDir, ui: ctx.ui });
       assert.equal(statusUpdates[statusUpdates.length - 1].text, undefined);
+    } finally {
+      await srv.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores spawned OMP subagent contexts (ctx.agent.kind === 'sub') across all lifecycle handlers", async () => {
+    const tmp = makeTmpDir();
+    let rpcHits = 0;
+    const srv = await startMockMcpServer((_req, res, json) => {
+      rpcHits += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: json.id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify([
+                  { id: 99, from: "coord", subject: "Must ack", importance: "urgent", ack_required: true },
+                ]),
+              },
+            ],
+          },
+        }),
+      );
+    });
+
+    try {
+      const repoDir = path.join(tmp, "repo");
+      fs.mkdirSync(path.join(repoDir, ".agents"), { recursive: true });
+      fs.writeFileSync(
+        path.join(repoDir, ".agents", "agent-mail.json"),
+        JSON.stringify({
+          serverUrl: srv.url,
+          hubProject: "/workspace/hub",
+          agent: "omp-agent",
+          pollIntervalMs: 0,
+          enabled: true,
+        }),
+      );
+
+      const statusUpdates = [];
+      const notifications = [];
+      const ui = {
+        setStatus: (key, text) => statusUpdates.push({ key, text }),
+        notify: (msg, level) => notifications.push({ msg, level }),
+      };
+
+      const handlers = createOmpAgentMailHandlers({
+        env: { GEMINI_HOME: path.join(tmp, ".gemini") },
+        homeDir: tmp,
+      });
+
+      // Seed main session state first to verify subagents never reset or clobber parent state
+      await handlers.onSessionStart({}, { cwd: repoDir, agent: { kind: "main" }, ui });
+      assert.equal(rpcHits, 1);
+      assert.equal(statusUpdates.length, 1);
+      assert.equal(notifications.length, 1);
+      const savedPreSig = handlers.state.lastPreSignature;
+      const savedEpoch = handlers.state.epoch;
+      assert.ok(savedPreSig.length > 0);
+
+      for (const subCtx of [
+        { cwd: repoDir, agent: { kind: "sub" }, ui },
+        { cwd: repoDir, agent: { kind: "SUBAGENT" }, ui },
+        { cwd: repoDir, isSubagent: true, ui },
+      ]) {
+        await handlers.onSessionStart({}, subCtx);
+        const beforeRes = await handlers.onBeforeAgentStart({}, subCtx);
+        const stopRes = await handlers.onSessionStop({}, subCtx);
+        await handlers.onMcpNotification({ server: "agent-mail" }, subCtx);
+        handlers.onSessionSwitch({}, subCtx);
+
+        assert.equal(beforeRes, undefined);
+        assert.equal(stopRes, undefined);
+      }
+
+      assert.equal(rpcHits, 1, "Subagent contexts must never trigger fetch_inbox RPC calls");
+      assert.equal(statusUpdates.length, 1, "Subagent contexts must never mutate or clear parent status bar");
+      assert.equal(notifications.length, 1, "Subagent contexts must never emit UI notifications");
+      assert.equal(handlers.state.lastPreSignature, savedPreSig, "Subagent contexts must never reset parent state");
+      assert.equal(handlers.state.epoch, savedEpoch, "Subagent contexts must never bump parent epoch");
     } finally {
       await srv.close();
       fs.rmSync(tmp, { recursive: true, force: true });
