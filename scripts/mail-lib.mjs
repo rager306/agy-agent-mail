@@ -169,6 +169,59 @@ export function resolveOmpAgentDir(opts = {}) {
   return path.join(home, ".omp", "agent");
 }
 
+const VALID_DECISION_ENV_NAME_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+/**
+ * Load non-secret shared Decision API config from `<GEMINI_HOME>/config/decision.json`
+ * (falling back to `<OMP_AGENT_DIR>/decision.json`). Refuses literal `apiKey` fields;
+ * secrets are read exclusively from `env[apiKeyEnv]`.
+ * @param {{ env?: NodeJS.ProcessEnv, homeDir?: string }} [opts]
+ */
+export function loadSharedDecisionConfig(opts = {}) {
+  const env = opts.env ?? process.env;
+  const home = opts.homeDir ?? (env.HOME || env.USERPROFILE || os.homedir());
+  const geminiPath = path.join(resolveGeminiHome({ env, homeDir: home }), "config", "decision.json");
+  const ompPath = path.join(resolveOmpAgentDir({ env, homeDir: home }), "decision.json");
+
+  let sourcePath = null;
+  let raw = readJsonFileSafe(geminiPath);
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    sourcePath = geminiPath;
+  } else {
+    raw = readJsonFileSafe(ompPath);
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      sourcePath = ompPath;
+    } else {
+      raw = null;
+    }
+  }
+
+  const literalApiKeyIgnored = Boolean(raw && ("apiKey" in raw || "api_key" in raw));
+  const rawEnvName = typeof raw?.apiKeyEnv === "string" ? raw.apiKeyEnv.trim() : "";
+  const apiKeyEnv = VALID_DECISION_ENV_NAME_RE.test(rawEnvName) ? rawEnvName : "GEMINI_API_KEY";
+  const apiKey = typeof env?.[apiKeyEnv] === "string" ? env[apiKeyEnv].trim() : "";
+
+  const envModel = String(env?.AGY_DECISION_MODEL || env?.GEMINI_DECISION_MODEL || "").trim();
+  const cfgModel = typeof raw?.model === "string" ? raw.model.trim() : "";
+  const model = envModel || cfgModel || "gemini-decision-2";
+
+  const rawTimeout = Number(raw?.timeoutMs);
+  const timeoutMs =
+    Number.isFinite(rawTimeout) && rawTimeout >= 500 && rawTimeout <= 30_000 ? Math.floor(rawTimeout) : null;
+
+  return {
+    sourcePath,
+    enabled: typeof raw?.enabled === "boolean" ? raw.enabled : undefined,
+    model,
+    apiKeyEnv,
+    apiKey,
+    hasApiKey: apiKey.length > 0,
+    timeoutMs,
+    literalApiKeyIgnored,
+    mailWatcher: raw?.mailWatcher && typeof raw.mailWatcher === "object" ? raw.mailWatcher : {},
+  };
+}
+
 /**
  * Resolve portable writable state/watcher directories across Linux, WSL, and Windows.
  * Never hardcodes OS-specific paths.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0
+
+- **Opt-in `gemini-decision-2` watcher triage (`scripts/mail-decision.mjs`, `scripts/mail-watcher.mjs`):**
+  - Added `--decision-triage` / `--no-decision-triage`, `AGY_AGENT_MAIL_DECISION_TRIAGE=on|off`, and shared non-secret config loader `loadSharedDecisionConfig()` (`<GEMINI_HOME>/config/decision.json` with `<OMP_AGENT_DIR>/decision.json` fallback; literal `apiKey` fields are ignored and keys are read strictly from `env[apiKeyEnv]`).
+  - Runs strictly **after** deterministic `allowFrom` / `requireTag` execution gates in a single batched `v1beta/decisions` request (`inj_<id>` `noul`, `route_<id>` `choice` via `criteria`, `urg_<id>` `score`).
+  - Refuses `herdr`/`dispatch` execution on detected prompt injections (`>= 0.65`, emitting `agent_mail_injection_blocked` and optional webhook alert), safely downgrades high-confidence non-`ack_required` `notify_only`/`ignore` messages without dropping contract ACKs, and fails open to deterministic watcher behavior on API errors, timeouts, or missing keys.
+
 ## 1.2.1
 
 - **OMP subagent isolation (`extensions/omp-agent-mail.mjs`):** Guarded all five OMP extension handlers (`session_start`, `before_agent_start`, `session_stop`, `mcp_notification`, `session_switch`) to exit immediately when `ctx?.agent?.kind === "sub"` (or `"subagent"` / `ctx?.isSubagent === true`), preventing spawned OMP subagents (`scout`, `reviewer`, `task`) from triggering redundant `fetch_inbox` polls, clobbering the parent UI status bar, or hitting `session_stop` ACK blocks.

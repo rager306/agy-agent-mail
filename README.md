@@ -94,7 +94,8 @@ Recommended for mapping multiple repositories and git worktrees outside git with
 - `AGY_AGENT_MAIL_TRUST_REPO_SERVER_URL` (`1`/`true` to explicitly allow repo `.agents/agent-mail.json` remote `serverUrl` overrides to use global bearer tokens)
 - `AGY_AGENT_MAIL_DISPATCH_ALLOWED_FROM` (comma-separated allowed sender names for `herdr --herdr-submit` and `dispatch`)
 - `AGY_AGENT_MAIL_DISPATCH_REQUIRE_TAG` (required subject/first-line tag such as `[GO]` for `herdr --herdr-submit` and `dispatch`)
-- `AGY_AGENT_MAIL_WEBHOOK_URL` (optional HTTP(S) webhook for `mail-watcher.mjs --mode notify` and failed `--mode dispatch` alerts)
+- `AGY_AGENT_MAIL_WEBHOOK_URL` (optional HTTP(S) webhook for `mail-watcher.mjs --mode notify`, blocked injection alerts, and failed `--mode dispatch` alerts)
+- `AGY_AGENT_MAIL_DECISION_TRIAGE` (`on` / `off`, optional opt-in `gemini-decision-2` inbox triage for `mail-watcher.mjs`; can also be set via `mailWatcher.enabled: true` in `~/.gemini/config/decision.json` or `~/.omp/agent/decision.json`, or `--decision-triage` / `--no-decision-triage`)
 
 ## Silent Mail Watcher Setup
 
@@ -103,6 +104,7 @@ Recommended for mapping multiple repositories and git worktrees outside git with
 - **`--mode notify` (default, 0 LLM tokens):** prints compact JSON and optionally POSTs to `AGY_AGENT_MAIL_WEBHOOK_URL` / `--webhook-env`.
 - **`--mode herdr` (observable supervised mode):** locates an idle Herdr pane via `herdr agent list` / `herdr pane list`, emits a best-effort toast (`herdr notification show`), and stages the prompt without submitting (`--herdr-stage`, default via `herdr pane send-text`) or submits explicitly (`--herdr-submit` via `herdr agent prompt`, gated by `dispatchAllowedFrom` + `dispatchRequireTag` + cooldown/hourly cap). If no idle pane is available or Herdr is offline, `seenIds` are NOT consumed so the next poll retries automatically (pass `--herdr-fallback-notify` to fall back to notify output instead).
 - **`--mode dispatch` (opt-in headless mode):** supports `--harness <agy|omp>`, `--allow-from`, `--require-tag`, `--agy-mode <accept-edits|auto|plan>`, `--print-timeout <duration>`, `--omp-bin <bin>`, `--omp-only-mcp <csv|none>` (defaults to `agent-mail` under `--harness omp`), `--omp-max-time <duration>`, `--omp-auto-approve`, `--dispatch-timeout-ms` up to `2700000` (45 minutes), and `--worktree` (detached git worktree under `<watcherDir>/worktrees/`, auto-cleaned only when completely clean and preserved on edits/failures). On non-zero exit, signal, or timeout, automatically posts `[FAILED]` / `[STALLED]` back to Agent Mail (`reply_message` with `send_message` fallback, redacted stderr tail + worktree path) and fires `webhookUrl`.
+- **Opt-in `--decision-triage` (`gemini-decision-2`):** runs strictly **after** hard `allowFrom` / `requireTag` gates (never weakens deterministic floors) using one batched `v1beta/decisions` call (`inj_<id>` `noul`, `route_<id>` `choice` via `criteria`: `{ dispatch_worker, ignore, notify_only, stage_herdr }`, `urg_<id>` `score`). Refuses execution and emits `agent_mail_injection_blocked` (+ optional webhook) when prompt injection is detected (`>= 0.65`), safely downgrades high-confidence non-`ack_required` `notify_only` / `ignore` chatter, reads non-secret shared config from `~/.gemini/config/decision.json` (or `~/.omp/agent/decision.json`, refusing literal `apiKey`), and fails open to deterministic watcher behavior on API errors or timeouts.
 
 ### Linux (`systemd` user timer)
 

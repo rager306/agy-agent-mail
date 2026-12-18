@@ -21,6 +21,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { evaluateWatcherTriage, resolveWatcherDecisionEnabled } from "./mail-decision.mjs";
 import {
   attachStdoutEpipeHandler,
   classifyInbox,
@@ -121,6 +122,7 @@ export function parseWatcherArgs(argv = process.argv.slice(2)) {
     maxPerHour: DEFAULT_DISPATCH_MAX_PER_HOUR,
     dispatchTimeoutMs: DEFAULT_DISPATCH_TIMEOUT_MS,
     limit: 20,
+    decisionTriage: null,
     dryRun: false,
     help: false,
   };
@@ -153,6 +155,10 @@ export function parseWatcherArgs(argv = process.argv.slice(2)) {
       opts.herdrFallbackNotify = true;
     } else if (arg === "--omp-auto-approve") {
       opts.ompAutoApprove = true;
+    } else if (arg === "--decision-triage") {
+      opts.decisionTriage = true;
+    } else if (arg === "--no-decision-triage") {
+      opts.decisionTriage = false;
     } else if (arg === "--cwd" && tokens[i + 1]) {
       opts.cwd = tokens[++i];
     } else if (arg === "--config" && tokens[i + 1]) {
@@ -832,14 +838,201 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
       return { silent: true, status: "empty", exitCode: 0 };
     }
 
+    // Opt-in `gemini-decision-2` semantic triage — strictly AFTER hard `allowFrom`/`requireTag` floor.
+    let triageSummary = null;
+    let activeSeenList = seenList;
+    let blockedSummaries = [];
+    let mixedNotifySummaries = [];
+    if (resolveWatcherDecisionEnabled(opts, env, deps)) {
+      const triageSlice = fresh.slice(0, MAX_DISPATCH_IDS);
+      const triage = await evaluateWatcherTriage(triageSlice, opts, env, deps);
+      if (triage.ok) {
+        triageSummary = {
+          status: triage.status,
+          model: triage.model,
+          latencyMs: triage.latencyMs,
+          blockedIds: triage.blockedIds,
+          routes: triage.routes,
+          fallback: false,
+        };
+        const blocked = [];
+        const ignored = [];
+        const notifyOnly = [];
+        const proceed = [];
+        for (const m of triageSlice) {
+          const r = triage.resultsById.get(String(m.id));
+          if (r?.verdict === "blocked_injection") blocked.push(m);
+          else if (r?.verdict === "ignore") ignored.push(m);
+          else if (r?.verdict === "notify_only") notifyOnly.push(m);
+          else proceed.push(m);
+        }
+        const triageBlockedIds = blocked.map((m) => String(m.id));
+        const triageIgnoredIds = ignored.map((m) => String(m.id));
+        blockedSummaries = blocked.map(summarizeMessage);
+
+        // Always refuse execution on prompt-injection messages in herdr/dispatch modes.
+        // Never backfill un-triaged `fresh.slice(MAX_DISPATCH_IDS)` into execution — leave tail
+        // unconsumed in `seenIds` so the next poll cycle triages it safely.
+        if (opts.mode !== "notify") {
+          const webhookUrl = resolveWebhookUrl(opts, env);
+
+          // Persist blocked/ignored IDs immediately (unless dry-run) so busy panes, herdr failures,
+          // or rate limits never cause infinite re-billing of already-screened messages.
+          if (triageBlockedIds.length > 0 || triageIgnoredIds.length > 0) {
+            activeSeenList = normalizeSeenIds([...activeSeenList, ...triageBlockedIds, ...triageIgnoredIds]);
+            if (!opts.dryRun) {
+              saveWatcherState(statePath, prev, {
+                seenIds: activeSeenList,
+                dispatchHistory: prevDispatches,
+                lastPollTs: now,
+              });
+            }
+          }
+
+          if (proceed.length === 0 && notifyOnly.length === 0) {
+            if (blocked.length > 0) {
+              const event = {
+                event: "agent_mail_injection_blocked",
+                mode: opts.mode,
+                dryRun: opts.dryRun,
+                agent: config.agent,
+                hubProject: config.hubProject,
+                blockedCount: blocked.length,
+                messages: blockedSummaries,
+                decisionTriage: triageSummary,
+              };
+              if (webhookUrl && !opts.dryRun) {
+                event.webhook = await postWebhookSafe(webhookUrl, event, deps.fetchImpl ?? globalThis.fetch);
+              }
+              return { silent: false, status: "injection_blocked", output: event, exitCode: 0 };
+            }
+            return {
+              silent: false,
+              status: "triaged_ignored",
+              output: {
+                event: "agent_mail_triaged_ignored",
+                mode: opts.mode,
+                dryRun: opts.dryRun,
+                agent: config.agent,
+                hubProject: config.hubProject,
+                messages: ignored.map(summarizeMessage),
+                decisionTriage: triageSummary,
+              },
+              exitCode: 0,
+            };
+          }
+
+          // Mixed batch with blocked injections: always emit dedicated injection webhook alert
+          if (blocked.length > 0 && webhookUrl && !opts.dryRun) {
+            await postWebhookSafe(
+              webhookUrl,
+              {
+                event: "agent_mail_injection_blocked",
+                mode: opts.mode,
+                dryRun: false,
+                agent: config.agent,
+                hubProject: config.hubProject,
+                blockedCount: blocked.length,
+                messages: blockedSummaries,
+                decisionTriage: triageSummary,
+              },
+              deps.fetchImpl ?? globalThis.fetch,
+            );
+          }
+
+          if (proceed.length === 0 && notifyOnly.length > 0) {
+            const notifyRes = await emitNotifyResult({
+              config,
+              fresh: notifyOnly,
+              prev,
+              seenList: activeSeenList,
+              prevDispatches,
+              statePath,
+              opts,
+              env,
+              deps,
+              now,
+            });
+            if (notifyRes.output) {
+              notifyRes.output.decisionTriage = triageSummary;
+              if (blockedSummaries.length > 0) notifyRes.output.blockedInjectionMessages = blockedSummaries;
+            }
+            return { ...notifyRes, status: notifyRes.status === "notified" ? "triaged_notify_only" : notifyRes.status };
+          }
+
+          // Mixed batch with both `proceed` and `notifyOnly`: deliver notify webhook + mark notifyOnly seen
+          if (notifyOnly.length > 0) {
+            mixedNotifySummaries = notifyOnly.map(summarizeMessage);
+            let notifyWebhookOk = true;
+            if (webhookUrl && !opts.dryRun) {
+              const whRes = await postWebhookSafe(
+                webhookUrl,
+                {
+                  event: "agent_mail_new",
+                  mode: "notify",
+                  dryRun: false,
+                  agent: config.agent,
+                  hubProject: config.hubProject,
+                  count: mixedNotifySummaries.length,
+                  webUrl: config.webUrl || null,
+                  messages: mixedNotifySummaries,
+                  decisionTriage: triageSummary,
+                },
+                deps.fetchImpl ?? globalThis.fetch,
+              );
+              notifyWebhookOk = whRes.sent;
+            }
+            if (notifyWebhookOk) {
+              activeSeenList = normalizeSeenIds([...activeSeenList, ...notifyOnly.map((m) => String(m.id))]);
+              if (!opts.dryRun) {
+                saveWatcherState(statePath, prev, {
+                  seenIds: activeSeenList,
+                  dispatchHistory: prevDispatches,
+                  lastPollTs: now,
+                });
+              }
+            }
+          }
+
+          // Execute strictly on verified `proceed` messages only (never un-triaged tail)
+          fresh = proceed;
+        }
+      } else {
+        triageSummary = {
+          status: triage.status,
+          ...(triage.model ? { model: triage.model } : {}),
+          ...(typeof triage.latencyMs === "number" ? { latencyMs: triage.latencyMs } : {}),
+          fallback: true,
+        };
+      }
+    }
+
     if (opts.mode === "notify") {
-      return emitNotifyResult({ config, fresh, prev, seenList, prevDispatches, statePath, opts, env, deps, now });
+      const notifyRes = await emitNotifyResult({
+        config,
+        fresh,
+        prev,
+        seenList: activeSeenList,
+        prevDispatches,
+        statePath,
+        opts,
+        env,
+        deps,
+        now,
+      });
+      if (triageSummary && notifyRes.output) notifyRes.output.decisionTriage = triageSummary;
+      return notifyRes;
     }
 
     const spawnImpl = deps.spawnImpl ?? spawnSync;
     const batch = fresh.slice(0, MAX_DISPATCH_IDS);
     const summaries = batch.map(summarizeMessage);
-    const nextSeen = normalizeSeenIds([...seenList, ...batch.map((m) => String(m.id))]);
+    const nextSeen = normalizeSeenIds([...activeSeenList, ...batch.map((m) => String(m.id))]);
+    const triageExtras = {
+      ...(triageSummary ? { decisionTriage: triageSummary } : {}),
+      ...(blockedSummaries.length > 0 ? { blockedInjectionMessages: blockedSummaries } : {}),
+      ...(mixedNotifySummaries.length > 0 ? { triagedNotifyOnly: mixedNotifySummaries } : {}),
+    };
 
     // Observable supervised mode: `--mode herdr`
     if (opts.mode === "herdr") {
@@ -866,9 +1059,9 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
         if (opts.herdrFallbackNotify) {
           const fallback = await emitNotifyResult({
             config,
-            fresh,
+            fresh: batch,
             prev,
-            seenList,
+            seenList: activeSeenList,
             prevDispatches,
             statePath,
             opts,
@@ -876,10 +1069,13 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
             deps,
             now,
           });
-          if (fallback.output) fallback.output.herdrFallbackReason = target.reason;
+          if (fallback.output) {
+            fallback.output.herdrFallbackReason = target.reason;
+            Object.assign(fallback.output, triageExtras);
+          }
           return fallback;
         }
-        // Do NOT consume seenIds when no idle pane was available
+        // Do NOT consume `batch` seenIds when no idle pane was available
         return {
           silent: false,
           status: "herdr_deferred",
@@ -889,6 +1085,7 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
             agent: config.agent,
             hubProject: config.hubProject,
             count: summaries.length,
+            ...triageExtras,
             messages: summaries,
           },
           exitCode: 0,
@@ -896,7 +1093,7 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
       }
 
       const paneId = target.pane.pane_id;
-      const promptText = buildDispatchPrompt(config, fresh);
+      const promptText = buildDispatchPrompt(config, batch);
       const herdrAction = opts.herdrSubmit ? "submit" : "stage";
       const herdrArgv = opts.herdrSubmit
         ? ["agent", "prompt", paneId, promptText]
@@ -912,6 +1109,7 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
             paneId,
             bin: opts.herdrBin,
             argv: herdrArgv,
+            ...triageExtras,
             messages: summaries,
           },
           exitCode: 0,
@@ -963,6 +1161,7 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
           action: herdrAction,
           paneId,
           toastSent: toast.sent,
+          ...triageExtras,
           messages: summaries,
         },
         exitCode: 0,
@@ -996,7 +1195,7 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
       };
     }
 
-    const argv = buildDispatchArgv(config, fresh, {
+    const argv = buildDispatchArgv(config, batch, {
       harness: opts.harness,
       agyMode: opts.agyMode,
       printTimeout: opts.printTimeout,
@@ -1015,6 +1214,7 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
           cwd,
           worktree: opts.worktree,
           argv,
+          ...triageExtras,
           messages: summaries,
         },
         exitCode: 0,
@@ -1084,6 +1284,7 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
       signal: run.signal ?? null,
       error: run.error ? redactSecretsSingleLine(run.error.message || run.error, 240, { tail: true }) : null,
       ...(wtInfo ? { worktreePath: wtInfo.wtPath, worktreeCleaned } : {}),
+      ...triageExtras,
       messages: summaries,
     };
 
@@ -1143,6 +1344,8 @@ function printHelp() {
       "  --max-per-hour <n>             Maximum runs per hour (default: 6)",
       "  --dispatch-timeout-ms <ms>     Subprocess timeout up to 2700000 / 45m (default: 180000)",
       "  --limit <n>                    Max messages to inspect per poll (default: 20)",
+      "  --decision-triage              Opt-in gemini-decision-2 triage after allowFrom/requireTag",
+      "  --no-decision-triage           Disable decision triage even when enabled via env/config",
       "  --dry-run                      Preview action without mutating state",
       "  -h, --help                     Show this help",
       "",
