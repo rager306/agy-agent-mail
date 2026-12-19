@@ -18,11 +18,13 @@ import {
   collectWorkspaceCandidates,
   extractInboxMessages,
   fetchInbox,
+  formatSessionStartMessage,
   isSubagentTranscript,
   loadAgentMailConfig,
   loadSharedDecisionConfig,
   matchGlobalWorkspaceEntry,
   normalizeWorkspacePath,
+  packMessageLines,
   parseHttpUrl,
   parseMcpHttpResponse,
   redactSecretsSingleLine,
@@ -2115,5 +2117,30 @@ describe("v1.3.0 opt-in gemini-decision-2 watcher triage (--decision-triage)", (
       await srv.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("v1.3.3 packs inbox summary lines within strict byte budget with clean overflow footer", () => {
+    const msgs = Array.from({ length: 8 }, (_, idx) => ({
+      id: 900 + idx,
+      from: `peer-agent-${idx}`,
+      subject: `Long contract subject line number ${idx} covering cross-repo schema synchronization`,
+      importance: idx === 0 ? "urgent" : "high",
+      ack_required: true,
+    }));
+
+    const lines = packMessageLines(msgs, { maxItems: 5, maxBytes: 260, overheadBytes: 0 });
+    assert.ok(lines.length >= 2);
+    assert.ok(Buffer.byteLength(lines.join("\n"), "utf8") <= 260);
+    assert.match(lines[lines.length - 1], /^- \.\.\.and \d+ more$/);
+
+    const classified = classifyInbox(msgs);
+    const formatted = formatSessionStartMessage(
+      { agent: "worker-a", hubProject: "/hub/demo", webUrl: "https://mail.example/ui" },
+      classified,
+      { maxBytes: 520 },
+    );
+    assert.ok(Buffer.byteLength(formatted, "utf8") <= 520);
+    assert.equal(formatted.includes("...(truncated)"), false, "Byte-budgeted packing must avoid mid-line truncation");
+    assert.match(formatted, /- \.\.\.and \d+ more/);
   });
 });

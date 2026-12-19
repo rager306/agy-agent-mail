@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.3
+
+- **Byte-budgeted inbox line packer (`packMessageLines` in `scripts/mail-lib.mjs`):** `SessionStart`, `PreInvocation`, and `Stop` inbox summaries now pack whole message lines within `MAX_INJECT_BYTES` (accounting for header and footer overhead) and append `- ...and N more` cleanly when either `MAX_DISPLAY_ITEMS` or the byte budget omits remaining messages, preventing mid-line truncation during busy multi-agent bursts.
+
 ## 1.3.2
 
 - **`gemini-decision-2 -> gemini-decision-1` fallback cascade (`scripts/mail-decision.mjs`):** Automatically retries once on `gemini-decision-1` within remaining timeout headroom (`>= 500ms`) when `gemini-decision-2` returns HTTP `404` or `429`, reporting `fallbackFrom` in triage results.
