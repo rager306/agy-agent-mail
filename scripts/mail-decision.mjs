@@ -161,47 +161,64 @@ export async function evaluateWatcherTriage(messages, _opts = {}, env = process.
     };
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(`timeout after ${timeoutMs}ms`)), timeoutMs);
-  timer.unref?.();
-
+  const allowFallback = deps.allowFallback !== false;
+  const candidateModels =
+    allowFallback && model === DEFAULT_MAIL_DECISION_MODEL
+      ? [DEFAULT_MAIL_DECISION_MODEL, "gemini-decision-1"]
+      : [model];
   const startedAt = Date.now();
+  const deadlineAt = startedAt + timeoutMs;
+  let activeModel = candidateModels[0];
   let response;
-  let rawText;
-  try {
-    response = await fetchFn(baseUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body: JSON.stringify({ model, input, questions }),
-      signal: controller.signal,
-    });
-    rawText = await response.text();
-  } catch (err) {
-    return {
-      ok: false,
-      fallback: true,
-      status: "fetch_error",
-      model,
-      latencyMs: Date.now() - startedAt,
-      error: redactSecretsSingleLine(err instanceof Error ? err.message : String(err), 120),
-    };
-  } finally {
-    clearTimeout(timer);
+  let rawText = "";
+
+  for (let i = 0; i < candidateModels.length; i += 1) {
+    activeModel = candidateModels[i];
+    const remainingMs = Math.max(300, deadlineAt - Date.now());
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`timeout after ${remainingMs}ms`)), remainingMs);
+    timer.unref?.();
+    try {
+      response = await fetchFn(baseUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body: JSON.stringify({ model: activeModel, input, questions }),
+        signal: controller.signal,
+      });
+      rawText = await response.text();
+    } catch (err) {
+      return {
+        ok: false,
+        fallback: true,
+        status: "fetch_error",
+        model: activeModel,
+        latencyMs: Date.now() - startedAt,
+        error: redactSecretsSingleLine(err instanceof Error ? err.message : String(err), 120),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+    const canFallback =
+      !response.ok &&
+      (response.status === 404 || response.status === 429) &&
+      i + 1 < candidateModels.length &&
+      deadlineAt - Date.now() >= 500;
+    if (!canFallback) break;
   }
   const latencyMs = Date.now() - startedAt;
 
   if (!response.ok) {
-    return { ok: false, fallback: true, status: `http_${response.status}`, model, latencyMs };
+    return { ok: false, fallback: true, status: `http_${response.status}`, model: activeModel, latencyMs };
   }
 
   let parsed;
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    return { ok: false, fallback: true, status: "invalid_json", model, latencyMs };
+    return { ok: false, fallback: true, status: "invalid_json", model: activeModel, latencyMs };
   }
 
   if (parsed?.prompt_feedback?.block_reason) {
@@ -209,14 +226,14 @@ export async function evaluateWatcherTriage(messages, _opts = {}, env = process.
       ok: false,
       fallback: true,
       status: `blocked_${parsed.prompt_feedback.block_reason}`,
-      model,
+      model: activeModel,
       latencyMs,
     };
   }
 
   const answers = parsed?.answers;
   if (!answers || typeof answers !== "object") {
-    return { ok: false, fallback: true, status: "missing_answers", model, latencyMs };
+    return { ok: false, fallback: true, status: "missing_answers", model: activeModel, latencyMs };
   }
 
   const resultsById = new Map();
@@ -283,7 +300,8 @@ export async function evaluateWatcherTriage(messages, _opts = {}, env = process.
     ok: true,
     fallback: false,
     status: blockedIds.length > 0 ? "injection_detected" : "ok",
-    model,
+    model: activeModel,
+    ...(activeModel !== model ? { fallbackFrom: model } : {}),
     latencyMs,
     blockedIds,
     routes,

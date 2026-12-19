@@ -2080,6 +2080,37 @@ describe("v1.3.0 opt-in gemini-decision-2 watcher triage (--decision-triage)", (
       });
       assert.equal(seenMailKey, "mail-file-key");
       assert.equal(rEnvFile.status, "dispatched");
+
+      // 10. v1.3.2: HTTP 429 on gemini-decision-2 cascades automatically to gemini-decision-1
+      messages = [
+        { id: 503, from: "hub-coord", subject: "[GO] Cascade check", importance: "high", ack_required: true },
+      ];
+      const mailModels = [];
+      const rCascade = await runWatcherOnce(baseOpts, makeEnv("cascade"), {
+        homeDir: tmp,
+        decisionFetchImpl: async (_url, init) => {
+          const b = JSON.parse(init.body);
+          mailModels.push(b.model);
+          if (b.model === "gemini-decision-2") {
+            return { ok: false, status: 429, text: async () => "rate limited" };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                answers: {
+                  inj_503: { type: "noul", noul: 0.01, confidence: 0.99 },
+                  route_503: { type: "choice", choice: "dispatch_worker", confidence: 0.95 },
+                  urg_503: { type: "score", score: 0.85, confidence: 0.92 },
+                },
+              }),
+          };
+        },
+        spawnImpl: mockSpawn,
+      });
+      assert.deepEqual(mailModels, ["gemini-decision-2", "gemini-decision-1"]);
+      assert.equal(rCascade.status, "dispatched");
     } finally {
       await srv.close();
       fs.rmSync(tmp, { recursive: true, force: true });

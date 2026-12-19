@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.2
+
+- **`gemini-decision-2 -> gemini-decision-1` fallback cascade (`scripts/mail-decision.mjs`):** Automatically retries once on `gemini-decision-1` within remaining timeout headroom (`>= 500ms`) when `gemini-decision-2` returns HTTP `404` or `429`, reporting `fallbackFrom` in triage results.
+
 ## 1.3.1
 
 - **Optional `apiKeyEnvFile` fallback in shared `decision.json` (`scripts/mail-lib.mjs`):** `loadSharedDecisionConfig()` now supports an optional user-global `"apiKeyEnvFile"` path (absolute or `~/...`, rejecting relative paths, safe no-eval `.env`/`export KEY=...` parser) when `env[apiKeyEnv]` is unset in non-login daemon or watcher environments; explicit process environment variables always take precedence and literal `apiKey` fields remain ignored.
