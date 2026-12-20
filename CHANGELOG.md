@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.4
+
+- **Modular decomposition of `scripts/mail-lib.mjs`:** Split the 1,546-line shared library into four zero-dependency ESM modules (`scripts/mail-runtime.mjs`, `scripts/mail-config.mjs`, `scripts/mail-rpc.mjs`, `scripts/mail-format.mjs`) while preserving 100% of the 51 re-exported symbols on `scripts/mail-lib.mjs` for full backward compatibility across Antigravity hooks, the OMP extension, and `mail-watcher.mjs`.
+
 ## 1.3.3
 
 - **Byte-budgeted inbox line packer (`packMessageLines` in `scripts/mail-lib.mjs`):** `SessionStart`, `PreInvocation`, and `Stop` inbox summaries now pack whole message lines within `MAX_INJECT_BYTES` (accounting for header and footer overhead) and append `- ...and N more` cleanly when either `MAX_DISPLAY_ITEMS` or the byte budget omits remaining messages, preventing mid-line truncation during busy multi-agent bursts.
