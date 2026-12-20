@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.5
+
+- **Modular decomposition of `scripts/mail-watcher.mjs`:** Split the 1,375-line silent watcher into three focused zero-dependency ESM modules (`scripts/watcher-args.mjs`, `scripts/watcher-state.mjs`, `scripts/watcher-modes.mjs`) with `scripts/mail-watcher.mjs` retained as the thin CLI orchestrator re-exporting all 16 public symbols.
+
 ## 1.3.4
 
 - **Modular decomposition of `scripts/mail-lib.mjs`:** Split the 1,546-line shared library into four zero-dependency ESM modules (`scripts/mail-runtime.mjs`, `scripts/mail-config.mjs`, `scripts/mail-rpc.mjs`, `scripts/mail-format.mjs`) while preserving 100% of the 51 re-exported symbols on `scripts/mail-lib.mjs` for full backward compatibility across Antigravity hooks, the OMP extension, and `mail-watcher.mjs`.

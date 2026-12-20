@@ -1,6 +1,6 @@
 {
   "name": "agy-agent-mail",
-  "version": "1.3.4",
+  "version": "1.3.5",
   "description": "Zero-dependency cross-platform Antigravity (agy) and oh-my-pi (omp) plugin for mcp_agent_mail_rust.",
   "type": "module",
   "private": true,

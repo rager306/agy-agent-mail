@@ -1,0 +1,361 @@
+/**
+ * Declarative CLI argument parsing, execution gate filtering, prompt/argv
+ * builders, and message summarization for `mail-watcher.mjs`.
+ */
+
+import { sanitizeSingleLine } from "./mail-lib.mjs";
+
+export const DEFAULT_DISPATCH_COOLDOWN_MS = 300_000;
+export const DEFAULT_DISPATCH_MAX_PER_HOUR = 6;
+export const DEFAULT_DISPATCH_TIMEOUT_MS = 180_000;
+export const MAX_DISPATCH_TIMEOUT_MS = 2_700_000; // 45 minutes
+export const MAX_DISPATCH_IDS = 10;
+export const MAX_SEEN_IDS = 500;
+export const LOCK_STALE_MS = 10 * 60 * 1_000;
+
+export const VALID_AGY_MODES = new Set(["accept-edits", "auto", "plan"]);
+export const VALID_HARNESSES = new Set(["agy", "omp"]);
+export const PRINT_TIMEOUT_RE = /^(?:0|(?:\d+(?:ms|s|m|h))+)$/;
+export const OMP_MAX_TIME_RE = /^(?:[1-9]\d*(?:\.\d+)?|\d*\.\d*[1-9]\d*)(?:[smh])?$/;
+export const OMP_ONLY_MCP_RE = /^[a-zA-Z0-9._,-]+$/;
+
+function parsePositiveInt(raw, fallback, min, max) {
+  const n = Number.parseInt(String(raw ?? "").trim(), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function splitCsv(raw) {
+  return String(raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function createDefaultWatcherOpts() {
+  return {
+    cwd: "",
+    configPath: "",
+    mode: "notify",
+    harness: "agy",
+    invalidHarness: "",
+    webhookEnv: "",
+    agyBin: "agy",
+    agyMode: "",
+    printTimeout: "",
+    ompBin: "omp",
+    ompOnlyMcp: "agent-mail",
+    ompMaxTime: "",
+    ompAutoApprove: false,
+    herdrBin: "herdr",
+    herdrPane: "",
+    herdrSubmit: false,
+    herdrFallbackNotify: false,
+    worktree: false,
+    allowFrom: [],
+    requireTag: "",
+    dispatchAll: false,
+    cooldownMs: DEFAULT_DISPATCH_COOLDOWN_MS,
+    maxPerHour: DEFAULT_DISPATCH_MAX_PER_HOUR,
+    dispatchTimeoutMs: DEFAULT_DISPATCH_TIMEOUT_MS,
+    limit: 20,
+    decisionTriage: null,
+    dryRun: false,
+    help: false,
+  };
+}
+
+function expandEqualsTokens(argv) {
+  const tokens = [];
+  for (const raw of argv) {
+    if (typeof raw === "string" && raw.startsWith("--")) {
+      const idx = raw.indexOf("=");
+      if (idx > 2) {
+        tokens.push(raw.slice(0, idx), raw.slice(idx + 1));
+        continue;
+      }
+    }
+    tokens.push(raw);
+  }
+  return tokens;
+}
+
+const BOOL_FLAG_SETTERS = {
+  "--help": (o) => {
+    o.help = true;
+  },
+  "-h": (o) => {
+    o.help = true;
+  },
+  "--dry-run": (o) => {
+    o.dryRun = true;
+  },
+  "--dispatch-all": (o) => {
+    o.dispatchAll = true;
+  },
+  "--worktree": (o) => {
+    o.worktree = true;
+  },
+  "--herdr-submit": (o) => {
+    o.herdrSubmit = true;
+  },
+  "--herdr-stage": (o) => {
+    o.herdrSubmit = false;
+  },
+  "--herdr-fallback-notify": (o) => {
+    o.herdrFallbackNotify = true;
+  },
+  "--omp-auto-approve": (o) => {
+    o.ompAutoApprove = true;
+  },
+  "--decision-triage": (o) => {
+    o.decisionTriage = true;
+  },
+  "--no-decision-triage": (o) => {
+    o.decisionTriage = false;
+  },
+};
+
+function setModeOpt(o, val) {
+  const m = String(val).trim().toLowerCase();
+  if (m === "dispatch") o.mode = "dispatch";
+  else if (m === "herdr") o.mode = "herdr";
+  else o.mode = "notify";
+}
+
+function setHarnessOpt(o, val) {
+  const h = String(val).trim().toLowerCase();
+  if (VALID_HARNESSES.has(h)) {
+    o.harness = h;
+    o.invalidHarness = "";
+  } else {
+    o.invalidHarness = h;
+  }
+}
+
+function setOmpOnlyMcpOpt(o, val) {
+  const trimmed = String(val).trim();
+  if (trimmed.toLowerCase() === "none") o.ompOnlyMcp = "";
+  else if (OMP_ONLY_MCP_RE.test(trimmed)) o.ompOnlyMcp = trimmed;
+}
+
+const VALUE_FLAG_SETTERS = {
+  "--cwd": (o, v) => {
+    o.cwd = v;
+  },
+  "--config": (o, v) => {
+    o.configPath = v;
+  },
+  "--mode": setModeOpt,
+  "--harness": setHarnessOpt,
+  "--webhook-env": (o, v) => {
+    o.webhookEnv = v;
+  },
+  "--agy-bin": (o, v) => {
+    o.agyBin = v;
+  },
+  "--agy-mode": (o, v) => {
+    const m = String(v).trim().toLowerCase();
+    if (VALID_AGY_MODES.has(m)) o.agyMode = m;
+  },
+  "--print-timeout": (o, v) => {
+    const val = String(v).trim();
+    if (PRINT_TIMEOUT_RE.test(val)) o.printTimeout = val;
+  },
+  "--omp-bin": (o, v) => {
+    o.ompBin = v;
+  },
+  "--omp-only-mcp": setOmpOnlyMcpOpt,
+  "--omp-max-time": (o, v) => {
+    const val = String(v).trim();
+    if (OMP_MAX_TIME_RE.test(val)) o.ompMaxTime = val;
+  },
+  "--herdr-bin": (o, v) => {
+    o.herdrBin = v;
+  },
+  "--herdr-pane": (o, v) => {
+    o.herdrPane = v.trim();
+  },
+  "--allow-from": (o, v) => {
+    o.allowFrom.push(...splitCsv(v));
+  },
+  "--require-tag": (o, v) => {
+    o.requireTag = String(v).trim();
+  },
+  "--cooldown-ms": (o, v) => {
+    o.cooldownMs = parsePositiveInt(v, DEFAULT_DISPATCH_COOLDOWN_MS, 0, 86_400_000);
+  },
+  "--max-per-hour": (o, v) => {
+    o.maxPerHour = parsePositiveInt(v, DEFAULT_DISPATCH_MAX_PER_HOUR, 1, 60);
+  },
+  "--dispatch-timeout-ms": (o, v) => {
+    o.dispatchTimeoutMs = parsePositiveInt(v, DEFAULT_DISPATCH_TIMEOUT_MS, 5_000, MAX_DISPATCH_TIMEOUT_MS);
+  },
+  "--limit": (o, v) => {
+    o.limit = parsePositiveInt(v, 20, 1, 50);
+  },
+};
+
+export function parseWatcherArgs(argv = process.argv.slice(2)) {
+  const opts = createDefaultWatcherOpts();
+  const tokens = expandEqualsTokens(argv);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const arg = tokens[i];
+    const boolSetter = BOOL_FLAG_SETTERS[arg];
+    if (boolSetter) {
+      boolSetter(opts);
+      continue;
+    }
+    const valSetter = VALUE_FLAG_SETTERS[arg];
+    if (valSetter && tokens[i + 1]) {
+      valSetter(opts, tokens[i + 1]);
+      i += 1;
+    }
+  }
+  return opts;
+}
+
+export function normalizeSeenIds(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const key = String(item ?? "").trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out.slice(-MAX_SEEN_IDS);
+}
+
+export function summarizeMessage(m) {
+  return {
+    id: m.id,
+    from: sanitizeSingleLine(m.from || "unknown", 48),
+    subject: sanitizeSingleLine(m.subject || "(no subject)", 120),
+    importance: sanitizeSingleLine(m.importance || "normal", 16).toLowerCase(),
+    ack_required: m.ack_required === true,
+    topic: m.topic ? sanitizeSingleLine(m.topic, 48) : null,
+    thread_id: m.thread_id ?? null,
+    created_ts: typeof m.created_ts === "string" ? m.created_ts : null,
+  };
+}
+
+function buildAllowedSenderSet(allowedFrom) {
+  const list = Array.isArray(allowedFrom) ? allowedFrom : [];
+  return new Set(
+    list
+      .map((s) =>
+        String(s || "")
+          .trim()
+          .toLowerCase(),
+      )
+      .filter(Boolean),
+  );
+}
+
+function matchesSenderGate(msg, allowedSet) {
+  if (allowedSet.size === 0) return true;
+  const from = String(msg?.from || "")
+    .trim()
+    .toLowerCase();
+  return allowedSet.has(from);
+}
+
+function matchesTagGate(msg, reqTag) {
+  if (!reqTag) return true;
+  const subject = String(msg?.subject || "").toLowerCase();
+  if (subject.includes(reqTag)) return true;
+  const firstBodyLine = String(msg?.body_md || "")
+    .split(/\r?\n/, 1)[0]
+    .toLowerCase();
+  return firstBodyLine.includes(reqTag);
+}
+
+export function applyExecutionGate(messages, gate = {}) {
+  const allowedSet = buildAllowedSenderSet(gate.allowedFrom);
+  const reqTag = String(gate.requireTag || "")
+    .trim()
+    .toLowerCase();
+  return messages.filter((m) => matchesSenderGate(m, allowedSet) && matchesTagGate(m, reqTag));
+}
+
+export function buildDispatchPrompt(config, messages) {
+  const ids = messages
+    .map((m) => String(m?.id ?? "").trim())
+    .filter((id) => /^\d+$/.test(id))
+    .slice(0, MAX_DISPATCH_IDS);
+  const idList = ids.length > 0 ? ids.map((id) => `#${id}`).join(", ") : "unread messages";
+  const extra = messages.length > MAX_DISPATCH_IDS ? ` (+${messages.length - MAX_DISPATCH_IDS} more)` : "";
+  return `Check agent-mail inbox (project_key: ${JSON.stringify(config.hubProject)}, agent_name: ${JSON.stringify(config.agent)}) for ${idList}${extra}, acknowledge ack_required messages, and handle according to repository boundaries.`;
+}
+
+function isValidOmpOnlyMcp(val) {
+  if (!val) return false;
+  if (val.toLowerCase() === "none") return false;
+  return OMP_ONLY_MCP_RE.test(val);
+}
+
+function buildOmpDispatchArgv(prompt, opts) {
+  const argv = ["-p"];
+  const onlyMcp = String(opts.ompOnlyMcp ?? "agent-mail").trim();
+  if (isValidOmpOnlyMcp(onlyMcp)) argv.push("--only-mcp", onlyMcp);
+  const maxTime = String(opts.ompMaxTime || opts.printTimeout || "").trim();
+  if (maxTime && OMP_MAX_TIME_RE.test(maxTime)) argv.push("--max-time", maxTime);
+  if (opts.ompAutoApprove === true) argv.push("--auto-approve");
+  argv.push(prompt);
+  return argv;
+}
+
+function buildAgyDispatchArgv(prompt, opts) {
+  const argv = [];
+  if (opts.agyMode && VALID_AGY_MODES.has(opts.agyMode)) argv.push("--mode", opts.agyMode);
+  if (opts.printTimeout && PRINT_TIMEOUT_RE.test(opts.printTimeout)) argv.push("--print-timeout", opts.printTimeout);
+  argv.push("--prompt", prompt);
+  return argv;
+}
+
+export function buildDispatchArgv(config, messages, opts = {}) {
+  const prompt = buildDispatchPrompt(config, messages);
+  return opts.harness === "omp" ? buildOmpDispatchArgv(prompt, opts) : buildAgyDispatchArgv(prompt, opts);
+}
+
+export function printWatcherHelp() {
+  process.stdout.write(
+    [
+      "Usage: node scripts/mail-watcher.mjs [options]",
+      "",
+      "Options:",
+      "  --cwd <dir>                    Workspace directory for config/worktree lookup",
+      "  --config <file>                Explicit agent-mail.json config path",
+      "  --mode <notify|herdr|dispatch> notify (default), herdr (supervised), or dispatch",
+      "  --harness <agy|omp>            Dispatch CLI harness (default: agy)",
+      "  --herdr-bin <bin>              Herdr CLI binary (default: herdr)",
+      "  --herdr-pane <paneId>          Explicit Herdr pane ID (e.g. w1:p1)",
+      "  --herdr-stage                  In herdr mode, stage prompt without submitting (default)",
+      "  --herdr-submit                 In herdr mode, submit via herdr agent prompt",
+      "  --herdr-fallback-notify        In herdr mode, fall back to notify if no idle pane",
+      "  --webhook-env <ENV_VAR>        Env var holding optional HTTP(S) webhook URL",
+      "  --agy-bin <bin>                Executable for --harness agy dispatch (default: agy)",
+      "  --agy-mode <mode>              Pass --mode <accept-edits|auto|plan> to agy",
+      "  --print-timeout <duration>     Pass --print-timeout <duration> (e.g. 45m) to agy",
+      "  --omp-bin <bin>                Executable for --harness omp dispatch (default: omp)",
+      "  --omp-only-mcp <csv|none>      Pass --only-mcp <names> to omp (default: agent-mail)",
+      "  --omp-max-time <duration>      Pass --max-time <duration> (e.g. 45m, 600) to omp",
+      "  --omp-auto-approve             Pass --auto-approve to omp (opt-in)",
+      "  --worktree                     Run dispatch inside an isolated detached git worktree",
+      "  --allow-from <a,b>             Only trigger herdr-submit/dispatch from listed senders",
+      "  --require-tag <tag>            Require subject/first-line tag (e.g. [GO])",
+      "  --dispatch-all                 Include normal-importance unread messages",
+      "  --cooldown-ms <ms>             Minimum ms between runs (default: 300000)",
+      "  --max-per-hour <n>             Maximum runs per hour (default: 6)",
+      "  --dispatch-timeout-ms <ms>     Subprocess timeout up to 2700000 / 45m (default: 180000)",
+      "  --limit <n>                    Max messages to inspect per poll (default: 20)",
+      "  --decision-triage              Opt-in gemini-decision-2 triage after allowFrom/requireTag",
+      "  --no-decision-triage           Disable decision triage even when enabled via env/config",
+      "  --dry-run                      Preview action without mutating state",
+      "  -h, --help                     Show this help",
+      "",
+    ].join("\n"),
+  );
+}
