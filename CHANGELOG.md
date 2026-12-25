@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.0
+
+- **Antigravity `1.6.x` operational guidance (`skills/agent-mail/SKILL.md`, `README.md`):** Documented why `agy-agent-mail` avoids upstream `#2767` cross-process `send_message` ghost-turn races, `agy >= 1.6.0` Auto-mode `readOnlyHint: true` auto-approval for read-only inbox peeks, and `#2614` (`agy mcp remove <name>` over `"disabled": true` in headless `agy -p` dispatch runs).
+
 ## 1.3.5
 
 - **Modular decomposition of `scripts/mail-watcher.mjs`:** Split the 1,375-line silent watcher into three focused zero-dependency ESM modules (`scripts/watcher-args.mjs`, `scripts/watcher-state.mjs`, `scripts/watcher-modes.mjs`) with `scripts/mail-watcher.mjs` retained as the thin CLI orchestrator re-exporting all 16 public symbols.

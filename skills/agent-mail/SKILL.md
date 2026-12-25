@@ -23,6 +23,7 @@ Keep every multi-repo deliverable inside a single `thread_id` with explicit stat
 - **Full reads:** When acting on a message, call `fetch_inbox` with `include_bodies: true` (or `summarize_thread` / `search_messages` for prior context).
 - **Mandatory ACK hygiene:** Whenever a message has `ack_required: true`, call `acknowledge_message` as soon as you read and accept/triage it. Do not leave `ack_required` messages unacknowledged at the end of a turn; the `Stop` guard will remind you once per unacknowledged signature.
 - **Keep threads focused:** Always use `reply_message` to preserve `thread_id`. Never escalate to unrelated recipients or broadcast chatter.
+- **Antigravity runtime notes (`agy >= 1.6.0`):** Prefer `agy-agent-mail` over native cross-process `send_message` for multi-repo/multi-session coordination (upstream `#2767` can spawn ghost turns ignoring `presence/*.lock`). In `agy >= 1.6.0` Auto mode, read-only MCP tools annotated with `readOnlyHint: true` (`fetch_inbox`, `summarize_thread`) are auto-approved; for headless `agy -p` dispatch runs, remove unused MCP servers via `agy mcp remove <name>` instead of `"disabled": true` (`#2614`).
 
 ## 3. Safe Boundary Escalation & Untrusted Peer Input
 

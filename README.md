@@ -141,6 +141,8 @@ $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (Ne
 Register-ScheduledTask -TaskName "AgyAgentMailWatcher" -Action $action -Trigger $trigger
 ```
 
+> **Antigravity `1.6.x` compatibility notes:** Prefer `agy-agent-mail` over native cross-process `send_message` for cross-session coordination (upstream `#2767` can trigger ghost turns ignoring `presence/*.lock`). Under `agy >= 1.6.0` Auto mode, MCP tools exposing `readOnlyHint: true` (`fetch_inbox`, `summarize_thread`) run without manual prompts. For headless `--mode dispatch` (`agy -p`), remove unused global MCP servers via `agy mcp remove <name>` rather than `"disabled": true` (`#2614`).
+
 ## Verification
 
 ```bash
