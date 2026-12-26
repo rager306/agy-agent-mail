@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.2
+
+- **Two-tier Herdr FYI delivery (`--herdr-fyi-submit` in `scripts/mail-watcher.mjs`, `scripts/watcher-args.mjs`, `scripts/watcher-modes.mjs`):**
+  - Added opt-in `--herdr-fyi-submit` alongside `--herdr-submit` so `normal`/`low` non-`ack_required` peer replies from `dispatchAllowedFrom` senders wake an idle Herdr pane with a loop-proof `[Agent Mail FYI - DO NOT REPLY]` summary prompt (`action: "fyi_submit"`, `event: "agent_mail_herdr_fyi_submitted"`), while `high`/`urgent`/`ack_required` messages continue using full action prompts (`action: "submit"`).
+
 ## 1.6.1
 
 - **Multi-session named Herdr discovery (`scripts/cli-surface.mjs`, `scripts/watcher-modes.mjs`, `scripts/conv-dispatch.mjs`, `scripts/mail-config.mjs`):**

@@ -10,7 +10,7 @@
     {
       "name": "agy-agent-mail",
       "description": "Zero-dependency mcp_agent_mail_rust lifecycle guards, /agent-mail skill, and zero-LLM watcher for oh-my-pi and Antigravity",
-      "version": "1.6.1",
+      "version": "1.6.2",
       "author": {
         "name": "Aleksei Podolinnyi"
       },

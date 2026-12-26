@@ -124,11 +124,18 @@ function isExecGateEnforced(effectiveMode, opts) {
   return effectiveMode === "conversation" && opts.conversationCreate;
 }
 
+function shouldUseSessionActionable(effectiveMode, opts, enforceExecGate) {
+  if (!enforceExecGate || opts.dispatchAll) return true;
+  return effectiveMode === "herdr" && opts.herdrSubmit && opts.herdrFyiSubmit;
+}
+
 function selectFreshCandidates(messages, config, opts, seenList) {
   const effectiveMode = resolveEffectiveWatcherMode(opts, config);
   const classified = classifyInbox(messages);
   const enforceExecGate = isExecGateEnforced(effectiveMode, opts);
-  const candidates = enforceExecGate && !opts.dispatchAll ? classified.highOrUnacked : classified.sessionActionable;
+  const candidates = shouldUseSessionActionable(effectiveMode, opts, enforceExecGate)
+    ? classified.sessionActionable
+    : classified.highOrUnacked;
   const seenSet = new Set(seenList);
   const selfLower = config.agent.toLowerCase();
   const unseen = candidates.filter((m) => isUnseenPeerMessage(m, seenSet, selfLower));

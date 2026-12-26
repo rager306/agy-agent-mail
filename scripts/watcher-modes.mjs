@@ -25,6 +25,8 @@ import {
 import {
   buildDispatchArgv,
   buildDispatchPrompt,
+  buildHerdrFyiPrompt,
+  isFyiOnlyBatch,
   MAX_DISPATCH_IDS,
   normalizeSeenIds,
   summarizeMessage,
@@ -437,8 +439,13 @@ async function handleMissingHerdrPane(ctx, reason) {
   return fallback;
 }
 
-function buildHerdrCommand(opts, paneId, promptText, herdrSession = "") {
-  const action = opts.herdrSubmit ? "submit" : "stage";
+function resolveHerdrAction(opts, isFyi) {
+  if (!opts.herdrSubmit) return "stage";
+  return isFyi ? "fyi_submit" : "submit";
+}
+
+function buildHerdrCommand({ opts, paneId, promptText, herdrSession = "", isFyi = false }) {
+  const action = resolveHerdrAction(opts, isFyi);
   const subargs = opts.herdrSubmit
     ? ["agent", "prompt", paneId, promptText]
     : ["pane", "send-text", paneId, promptText];
@@ -474,14 +481,21 @@ function buildHerdrDryRunResult(ctx, paneId, cmd, herdrSession = "") {
   return { silent: false, status: "dry_run_herdr", output, exitCode: 0 };
 }
 
+const HERDR_SUCCESS_META = {
+  stage: { event: "agent_mail_herdr_staged", status: "herdr_staged" },
+  submit: { event: "agent_mail_herdr_submitted", status: "herdr_submitted" },
+  fyi_submit: { event: "agent_mail_herdr_fyi_submitted", status: "herdr_fyi_submitted" },
+};
+
 function persistAndBuildHerdrSuccess({ ctx, paneId, action, toast, herdrSession = "" }) {
   const isSubmit = ctx.opts.herdrSubmit;
   const nextHistory = isSubmit ? [...ctx.prevDispatches, ctx.now] : ctx.prevDispatches;
   const patch = { seenIds: ctx.nextSeen, dispatchHistory: nextHistory, lastPollTs: ctx.now };
   if (isSubmit) patch.lastDispatchTs = ctx.now;
   saveWatcherState(ctx.statePath, ctx.prev, patch);
+  const meta = HERDR_SUCCESS_META[action] || HERDR_SUCCESS_META.stage;
   const output = {
-    event: isSubmit ? "agent_mail_herdr_submitted" : "agent_mail_herdr_staged",
+    event: meta.event,
     action,
     paneId,
     toastSent: toast.sent,
@@ -489,7 +503,7 @@ function persistAndBuildHerdrSuccess({ ctx, paneId, action, toast, herdrSession 
     messages: ctx.summaries,
   };
   if (herdrSession) output.herdrSession = herdrSession;
-  return { silent: false, status: isSubmit ? "herdr_submitted" : "herdr_staged", output, exitCode: 0 };
+  return { silent: false, status: meta.status, output, exitCode: 0 };
 }
 
 function sendHerdrSummaryToast(ctx, herdrSession = "") {
@@ -550,6 +564,12 @@ function executeHerdrDelivery(ctx, paneId, herdrSession, cmd) {
   return persistAndBuildHerdrSuccess({ ctx, paneId, action: cmd.action, toast, herdrSession });
 }
 
+function resolveHerdrPromptSpec(opts, config, batch) {
+  const isFyi = Boolean(opts.herdrSubmit && opts.herdrFyiSubmit && isFyiOnlyBatch(batch));
+  const promptText = isFyi ? buildHerdrFyiPrompt(config, batch) : buildDispatchPrompt(config, batch);
+  return { isFyi, promptText };
+}
+
 export async function runHerdrMode(ctx) {
   const early = checkHerdrPreconditions(ctx);
   if (early) return early;
@@ -568,7 +588,8 @@ export async function runHerdrMode(ctx) {
 
   const paneId = target.pane.pane_id;
   const herdrSession = resolvePreferredSession(target.herdrSession, requestedSession);
-  const cmd = buildHerdrCommand(opts, paneId, buildDispatchPrompt(config, batch), herdrSession);
+  const { isFyi, promptText } = resolveHerdrPromptSpec(opts, config, batch);
+  const cmd = buildHerdrCommand({ opts, paneId, promptText, herdrSession, isFyi });
   if (opts.dryRun) return buildHerdrDryRunResult(ctx, paneId, cmd, herdrSession);
   return executeHerdrDelivery(ctx, paneId, herdrSession, cmd);
 }

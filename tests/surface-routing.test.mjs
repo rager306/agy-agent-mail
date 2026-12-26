@@ -570,3 +570,78 @@ test("cli-herdr supports named Herdr sessions without w1:p1 collisions and isola
   assert.equal(dispRes.output.herdrSession, "alpha-sess");
   assert.deepEqual(dispRes.output.argv.slice(0, 5), ["--session", "alpha-sess", "agent", "prompt", "w1:p1"]);
 });
+
+test("mail-watcher --herdr-fyi-submit delivers normal non-ACK peer replies as DO-NOT-REPLY without loosening sender gates", async (t) => {
+  const homeDir = makeTempDir("agy-herdr-fyi-");
+  const repoAlpha = path.join(homeDir, "repo-alpha");
+  fs.mkdirSync(repoAlpha, { recursive: true });
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+
+  const inbox = new Map([
+    [
+      "alpha",
+      [
+        { id: 91, from: "beta", subject: "Re: Ping", importance: "normal", ack_required: false },
+        { id: 92, from: "stranger", subject: "Unsolicited", importance: "normal", ack_required: false },
+      ],
+    ],
+  ]);
+  const mailSrv = await startMailMockServer(inbox);
+  t.after(() => mailSrv.close());
+
+  writeGlobalMailConfig(homeDir, mailSrv.url, {
+    [repoAlpha]: {
+      agent: "alpha",
+      surface: "cli-herdr",
+      herdrSession: "alpha-sess",
+      dispatchAllowedFrom: ["beta"],
+      dispatchRequireTag: "",
+    },
+  });
+
+  const bySession = new Map([["alpha-sess", [makeNamedHerdrAgent(repoAlpha, "idle", "conv-alpha-1")]]]);
+  const calls = [];
+  const spawnImpl = (bin, args, options) => {
+    calls.push({ bin, args, cwd: options?.cwd, shell: options?.shell });
+    return bin === "herdr" ? routeNamedHerdrSpawn(args, bySession) : okSpawn("");
+  };
+  const env = makeIsolatedEnv(homeDir);
+
+  // Without --herdr-fyi-submit, normal non-ACK reply stays silent (default anti-loop)
+  const skipped = await runWatcherOnce(
+    parseWatcherArgs(["--cwd", repoAlpha, "--mode", "auto", "--herdr-submit"]),
+    env,
+    {
+      homeDir,
+      spawnImpl,
+      nowMs: () => 1_700_000_000_000,
+    },
+  );
+  assert.equal(skipped.status, "empty");
+
+  // With --herdr-fyi-submit, only allowed peer (#91) is delivered as DO-NOT-REPLY FYI; stranger (#92) is rejected
+  calls.length = 0;
+  const fyi = await runWatcherOnce(
+    parseWatcherArgs(["--cwd", repoAlpha, "--mode", "auto", "--herdr-submit", "--herdr-fyi-submit"]),
+    env,
+    { homeDir, spawnImpl, nowMs: () => 1_700_000_000_000 },
+  );
+  assert.equal(fyi.status, "herdr_fyi_submitted");
+  assert.equal(fyi.output.event, "agent_mail_herdr_fyi_submitted");
+  assert.equal(fyi.output.action, "fyi_submit");
+  assert.deepEqual(
+    fyi.output.messages.map((m) => m.id),
+    [91],
+  );
+  const promptCall = calls.find((c) => c.args[2] === "agent" && c.args[3] === "prompt");
+  assert.equal(promptCall.args[5].includes("[Agent Mail FYI - DO NOT REPLY]"), true);
+  assert.equal(promptCall.args[5].includes("Do NOT call send_message or reply_message"), true);
+
+  // Second poll is silent because #91 is recorded in seenIds
+  const repeat = await runWatcherOnce(
+    parseWatcherArgs(["--cwd", repoAlpha, "--mode", "auto", "--herdr-submit", "--herdr-fyi-submit"]),
+    env,
+    { homeDir, spawnImpl, nowMs: () => 1_700_000_090_000 },
+  );
+  assert.equal(repeat.status, "empty");
+});

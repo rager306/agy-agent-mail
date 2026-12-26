@@ -52,6 +52,7 @@ function createDefaultWatcherOpts() {
     herdrSession: "",
     herdrPane: "",
     herdrSubmit: false,
+    herdrFyiSubmit: false,
     herdrFallbackNotify: false,
     conversationCreate: false,
     conversationAnnotate: false,
@@ -110,6 +111,9 @@ const BOOL_FLAG_SETTERS = {
   },
   "--herdr-submit": (o) => {
     o.herdrSubmit = true;
+  },
+  "--herdr-fyi-submit": (o) => {
+    o.herdrFyiSubmit = true;
   },
   "--herdr-stage": (o) => {
     o.herdrSubmit = false;
@@ -328,14 +332,34 @@ export function applyExecutionGate(messages, gate = {}) {
   return messages.filter((m) => matchesSenderGate(m, allowedSet) && matchesTagGate(m, reqTag));
 }
 
-export function buildDispatchPrompt(config, messages) {
+function collectDispatchMessageIds(messages) {
   const ids = messages
     .map((m) => String(m?.id ?? "").trim())
     .filter((id) => /^\d+$/.test(id))
     .slice(0, MAX_DISPATCH_IDS);
   const idList = ids.length > 0 ? ids.map((id) => `#${id}`).join(", ") : "unread messages";
   const extra = messages.length > MAX_DISPATCH_IDS ? ` (+${messages.length - MAX_DISPATCH_IDS} more)` : "";
-  return `Check agent-mail inbox (project_key: ${JSON.stringify(config.hubProject)}, agent_name: ${JSON.stringify(config.agent)}) for ${idList}${extra}, acknowledge ack_required messages, and handle according to repository boundaries.`;
+  return `${idList}${extra}`;
+}
+
+export function isFyiOnlyBatch(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return false;
+  return messages.every((m) => {
+    const imp = String(m?.importance || "normal").toLowerCase();
+    return m?.ack_required !== true && imp !== "high" && imp !== "urgent";
+  });
+}
+
+export function buildDispatchPrompt(config, messages) {
+  const target = collectDispatchMessageIds(messages);
+  return `Check agent-mail inbox (project_key: ${JSON.stringify(config.hubProject)}, agent_name: ${JSON.stringify(config.agent)}) for ${target}, acknowledge ack_required messages, and handle according to repository boundaries.`;
+}
+
+export function buildHerdrFyiPrompt(config, messages) {
+  const target = collectDispatchMessageIds(messages);
+  const senders = [...new Set(messages.map((m) => sanitizeSingleLine(m?.from || "", 40)).filter(Boolean))].slice(0, 4);
+  const fromPart = senders.length > 0 ? ` from ${senders.join(", ")}` : "";
+  return `[Agent Mail FYI - DO NOT REPLY] Read ${target}${fromPart} via agent-mail fetch_inbox (project_key: ${JSON.stringify(config.hubProject)}, agent_name: ${JSON.stringify(config.agent)}, include_bodies: true, mark_read: true) and show the user a brief 1-3 line summary. Do NOT call send_message or reply_message and do NOT modify files.`;
 }
 
 function isValidOmpOnlyMcp(val) {
@@ -385,6 +409,7 @@ export function printWatcherHelp() {
       "  --herdr-pane <paneId>          Explicit Herdr pane ID (e.g. w1:p1)",
       "  --herdr-stage                  In herdr mode, stage prompt without submitting (default)",
       "  --herdr-submit                 In herdr mode, submit via herdr agent prompt",
+      "  --herdr-fyi-submit             With --herdr-submit, also deliver normal non-ACK peer replies as DO-NOT-REPLY FYI",
       "  --herdr-fallback-notify        In herdr mode, fall back to notify if no idle pane",
       "  --conversation-stage           In conversation mode, preview without creating (default)",
       "  --conversation-create          In conversation mode, create via ConversationService",

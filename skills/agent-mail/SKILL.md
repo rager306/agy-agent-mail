@@ -74,7 +74,7 @@ Run `scripts/mail-watcher.mjs` from a Linux `systemd` user timer or Windows Task
   ```bash
   node scripts/mail-watcher.mjs --cwd /path/to/repo --mode herdr
   ```
-  Finds an idle Herdr pane matching `--cwd` (or `--herdr-pane <id>`), shows a best-effort toast (`herdr notification show`), and stages the prompt without submitting (`herdr pane send-text`). Pass `--herdr-submit` to submit via `herdr agent prompt` (enforcing `dispatchAllowedFrom`, `dispatchRequireTag`, cooldown, and hourly caps). When no idle pane is available, `seenIds` are NOT consumed so the next tick retries cleanly (pass `--herdr-fallback-notify` to fall back to notify mode instead).
+  Finds an idle Herdr pane matching `--cwd` (or `--herdr-pane <id>`), shows a best-effort toast (`herdr notification show`), and stages the prompt without submitting (`herdr pane send-text`). Pass `--herdr-submit` to submit via `herdr agent prompt` (enforcing `dispatchAllowedFrom`, `dispatchRequireTag`, cooldown, and hourly caps), and optionally `--herdr-fyi-submit` to also surface `normal` non-`ack_required` peer replies with a loop-proof `[Agent Mail FYI - DO NOT REPLY]` summary prompt. When no idle pane is available, `seenIds` are NOT consumed so the next tick retries cleanly (pass `--herdr-fallback-notify` to fall back to notify mode instead).
 - **Opt-in headless dispatch mode (bounded one-shot `agy` or `omp` run):**
   ```bash
   # Antigravity (default --harness agy)
