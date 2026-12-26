@@ -38,6 +38,7 @@ import {
   summarizeMessage,
   VALID_HARNESSES,
 } from "./watcher-args.mjs";
+import { buildRemoteMailRefusal, runCliServerMode, runRemoteMailSurfaceGuard } from "./watcher-cli-server.mjs";
 import { annotateOnEarlyTriage, runConversationMode, selectUnannotatedEscalations } from "./watcher-conversation.mjs";
 import { findHerdrTargetPane, runDecisionTriageStep, runDispatchMode, runHerdrMode } from "./watcher-modes.mjs";
 import { acquireLock, emitNotifyResult, releaseLock, watcherKey } from "./watcher-state.mjs";
@@ -102,15 +103,31 @@ function isUnseenPeerMessage(msg, seenSet, selfAgentLower) {
   return !from || from !== selfAgentLower;
 }
 
-function isExecGateEnforced(opts) {
-  if (opts.mode === "dispatch") return true;
-  if (opts.mode === "herdr" && opts.herdrSubmit) return true;
-  return opts.mode === "conversation" && opts.conversationCreate;
+const SURFACE_TO_WATCHER_MODE = {
+  "ide-conversation": "conversation",
+  "cli-server": "cli-server",
+  "cli-herdr": "herdr",
+  "cli-dispatch": "dispatch",
+  "remote-mail": "remote-mail",
+};
+
+function resolveEffectiveWatcherMode(opts, config) {
+  if (opts.mode === "notify") return "notify";
+  if (config.surface === "remote-mail") return "remote-mail";
+  if (opts.mode === "auto") return SURFACE_TO_WATCHER_MODE[config.surface] || "dispatch";
+  return opts.mode;
+}
+
+function isExecGateEnforced(effectiveMode, opts) {
+  if (effectiveMode === "dispatch" || effectiveMode === "cli-server") return true;
+  if (effectiveMode === "herdr" && opts.herdrSubmit) return true;
+  return effectiveMode === "conversation" && opts.conversationCreate;
 }
 
 function selectFreshCandidates(messages, config, opts, seenList) {
+  const effectiveMode = resolveEffectiveWatcherMode(opts, config);
   const classified = classifyInbox(messages);
-  const enforceExecGate = isExecGateEnforced(opts);
+  const enforceExecGate = isExecGateEnforced(effectiveMode, opts);
   const candidates = enforceExecGate && !opts.dispatchAll ? classified.highOrUnacked : classified.sessionActionable;
   const seenSet = new Set(seenList);
   const selfLower = config.agent.toLowerCase();
@@ -129,16 +146,19 @@ function buildTriageExtras(triage) {
   return extras;
 }
 
-async function dispatchByMode(ctx, triage) {
-  if (ctx.opts.mode === "notify") {
-    const notifyRes = await emitNotifyResult({ ...ctx, fresh: triage.fresh, seenList: triage.activeSeenList });
-    if (triage.triageSummary && notifyRes.output) notifyRes.output.decisionTriage = triage.triageSummary;
-    return notifyRes;
-  }
+const MODE_HANDLERS = {
+  "remote-mail": runRemoteMailSurfaceGuard,
+  herdr: runHerdrMode,
+  conversation: runConversationMode,
+  "cli-server": runCliServerMode,
+  dispatch: runDispatchMode,
+};
 
+function buildModeContext(ctx, effectiveMode, triage) {
   const batch = triage.fresh.slice(0, MAX_DISPATCH_IDS);
-  const modeCtx = {
+  return {
     ...ctx,
+    opts: { ...ctx.opts, mode: effectiveMode, cliModel: ctx.opts.cliModel || ctx.config.cliModel || "" },
     spawnImpl: ctx.deps.spawnImpl ?? spawnSync,
     batch,
     summaries: batch.map(summarizeMessage),
@@ -146,9 +166,23 @@ async function dispatchByMode(ctx, triage) {
     nextSeen: normalizeSeenIds([...triage.activeSeenList, ...batch.map((m) => String(m.id))]),
     triageExtras: buildTriageExtras(triage),
   };
-  if (ctx.opts.mode === "herdr") return runHerdrMode(modeCtx);
-  if (ctx.opts.mode === "conversation") return runConversationMode(modeCtx);
-  return runDispatchMode(modeCtx);
+}
+
+async function dispatchByMode(ctx, triage) {
+  const effectiveMode = ctx.opts.mode;
+  if (effectiveMode === "notify") {
+    const notifyRes = await emitNotifyResult({ ...ctx, fresh: triage.fresh, seenList: triage.activeSeenList });
+    if (triage.triageSummary && notifyRes.output) notifyRes.output.decisionTriage = triage.triageSummary;
+    return notifyRes;
+  }
+  const modeCtx = buildModeContext(ctx, effectiveMode, triage);
+  const handler = MODE_HANDLERS[effectiveMode] || runDispatchMode;
+  return handler(modeCtx);
+}
+
+function buildRemoteEarlyRefusal(runCtx) {
+  const batch = runCtx.fresh.slice(0, MAX_DISPATCH_IDS);
+  return buildRemoteMailRefusal({ ...runCtx, batch, summaries: batch.map(summarizeMessage), triageExtras: {} });
 }
 
 function collectConversationEscalations(messages, config, opts, prevAnnotatedIds) {
@@ -156,6 +190,27 @@ function collectConversationEscalations(messages, config, opts, prevAnnotatedIds
   if (!(opts.conversationAnchorId || config.conversationAnchorId)) return [];
   const classified = classifyInbox(messages);
   return selectUnannotatedEscalations(classified.sessionActionable, prevAnnotatedIds, config.agent.toLowerCase());
+}
+
+async function runEscalationOnlyPass(runCtx, seenList) {
+  return runConversationMode({
+    ...runCtx,
+    batch: [],
+    summaries: [],
+    activeSeenList: seenList,
+    nextSeen: seenList,
+    triageExtras: {},
+  });
+}
+
+async function runTriagedWatcherPass(runCtx, effectiveMode) {
+  if (effectiveMode === "remote-mail" && !runCtx.opts.conversationFallbackNotify) {
+    return buildRemoteEarlyRefusal(runCtx);
+  }
+  const triageCtx = effectiveMode === "remote-mail" ? { ...runCtx, opts: { ...runCtx.opts, mode: "notify" } } : runCtx;
+  const triage = await runDecisionTriageStep(triageCtx);
+  if (triage.earlyResult) return annotateOnEarlyTriage(runCtx, triage.earlyResult);
+  return dispatchByMode(runCtx, triage);
 }
 
 async function executeWatcherLocked(ctx) {
@@ -169,24 +224,20 @@ async function executeWatcherLocked(ctx) {
   });
   if (!inboxRes.ok) return { silent: true, status: "fetch_failed", error: inboxRes.error, exitCode: 0 };
 
-  const fresh = selectFreshCandidates(inboxRes.messages, ctx.config, ctx.opts, loaded.seenList);
-  const escalations = collectConversationEscalations(inboxRes.messages, ctx.config, ctx.opts, loaded.prevAnnotatedIds);
+  const effectiveMode = resolveEffectiveWatcherMode(ctx.opts, ctx.config);
+  const resolvedOpts = { ...ctx.opts, mode: effectiveMode };
+  const fresh = selectFreshCandidates(inboxRes.messages, ctx.config, resolvedOpts, loaded.seenList);
+  const escalations = collectConversationEscalations(
+    inboxRes.messages,
+    ctx.config,
+    resolvedOpts,
+    loaded.prevAnnotatedIds,
+  );
   if (fresh.length === 0 && escalations.length === 0) return { silent: true, status: "empty", exitCode: 0 };
 
-  const runCtx = { ...ctx, ...loaded, fresh, escalations };
-  if (fresh.length === 0) {
-    return runConversationMode({
-      ...runCtx,
-      batch: [],
-      summaries: [],
-      activeSeenList: loaded.seenList,
-      nextSeen: loaded.seenList,
-      triageExtras: {},
-    });
-  }
-  const triage = await runDecisionTriageStep(runCtx);
-  if (triage.earlyResult) return annotateOnEarlyTriage(runCtx, triage.earlyResult);
-  return dispatchByMode(runCtx, triage);
+  const runCtx = { ...ctx, opts: resolvedOpts, ...loaded, fresh, escalations };
+  if (fresh.length === 0) return runEscalationOnlyPass(runCtx, loaded.seenList);
+  return runTriagedWatcherPass(runCtx, effectiveMode);
 }
 
 export async function runWatcherOnce(opts, env = process.env, deps = {}) {

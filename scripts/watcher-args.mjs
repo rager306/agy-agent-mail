@@ -59,6 +59,9 @@ function createDefaultWatcherOpts() {
     conversationProjectId: "",
     conversationAnchorId: "",
     allowDefaultProject: false,
+    cliModel: "",
+    cliFallbackDispatch: false,
+    cliJsonOutput: false,
     worktree: false,
     allowFrom: [],
     requireTag: "",
@@ -128,6 +131,9 @@ const BOOL_FLAG_SETTERS = {
   "--allow-default-project": (o) => {
     o.allowDefaultProject = true;
   },
+  "--cli-fallback-dispatch": (o) => {
+    o.cliFallbackDispatch = true;
+  },
   "--omp-auto-approve": (o) => {
     o.ompAutoApprove = true;
   },
@@ -139,12 +145,11 @@ const BOOL_FLAG_SETTERS = {
   },
 };
 
+const VALID_WATCHER_MODES = new Set(["dispatch", "herdr", "conversation", "cli-server", "auto"]);
+
 function setModeOpt(o, val) {
   const m = String(val).trim().toLowerCase();
-  if (m === "dispatch") o.mode = "dispatch";
-  else if (m === "herdr") o.mode = "herdr";
-  else if (m === "conversation") o.mode = "conversation";
-  else o.mode = "notify";
+  o.mode = VALID_WATCHER_MODES.has(m) ? m : "notify";
 }
 
 function setHarnessOpt(o, val) {
@@ -203,6 +208,10 @@ const VALUE_FLAG_SETTERS = {
   "--conversation-model": (o, v) => {
     const val = String(v).trim();
     if (SAFE_CONV_MODEL_RE.test(val)) o.conversationModel = val;
+  },
+  "--cli-model": (o, v) => {
+    const val = String(v).trim();
+    if (SAFE_CONV_MODEL_RE.test(val)) o.cliModel = val;
   },
   "--conversation-project-id": (o, v) => {
     o.conversationProjectId = String(v).trim();
@@ -345,6 +354,8 @@ function buildAgyDispatchArgv(prompt, opts) {
   const argv = [];
   if (opts.agyMode && VALID_AGY_MODES.has(opts.agyMode)) argv.push("--mode", opts.agyMode);
   if (opts.printTimeout && PRINT_TIMEOUT_RE.test(opts.printTimeout)) argv.push("--print-timeout", opts.printTimeout);
+  if (opts.cliModel && SAFE_CONV_MODEL_RE.test(opts.cliModel)) argv.push("--model", opts.cliModel);
+  if (opts.cliJsonOutput) argv.push("--output-format", "json");
   argv.push("--prompt", prompt);
   return argv;
 }
@@ -362,7 +373,7 @@ export function printWatcherHelp() {
       "Options:",
       "  --cwd <dir>                    Workspace directory for config/worktree lookup",
       "  --config <file>                Explicit agent-mail.json config path",
-      "  --mode <notify|herdr|dispatch|conversation> Watcher output/execution mode (default: notify)",
+      "  --mode <notify|herdr|dispatch|conversation|cli-server|auto> Watcher mode (default: notify)",
       "  --harness <agy|omp>            Dispatch CLI harness (default: agy)",
       "  --herdr-bin <bin>              Herdr CLI binary (default: herdr)",
       "  --herdr-pane <paneId>          Explicit Herdr pane ID (e.g. w1:p1)",
@@ -372,11 +383,13 @@ export function printWatcherHelp() {
       "  --conversation-stage           In conversation mode, preview without creating (default)",
       "  --conversation-create          In conversation mode, create via ConversationService",
       "  --conversation-annotate        Star + tag needs-attention on anchor for [BLOCKED]/high-ACK",
-      "  --conversation-fallback-notify Fall back to notify if Antigravity LS is unavailable",
+      "  --conversation-fallback-notify Fall back to notify if LS or CLI server is unavailable",
       "  --conversation-model <model>   Model alias/ID for CreateConversation (default: flash)",
       "  --conversation-project-id <id> Override target Antigravity projectId",
       "  --conversation-anchor-id <id>  Override target Antigravity anchor conversationId",
       "  --allow-default-project        Allow CreateConversation on default-cli-project",
+      "  --cli-model <model>            Explicit --model ID for agy -p (cli-server/dispatch)",
+      "  --cli-fallback-dispatch        In cli-server mode, fall back to agy -p when server inactive",
       "  --webhook-env <ENV_VAR>        Env var holding optional HTTP(S) webhook URL",
       "  --agy-bin <bin>                Executable for --harness agy dispatch (default: agy)",
       "  --agy-mode <mode>              Pass --mode <accept-edits|auto|plan> to agy",

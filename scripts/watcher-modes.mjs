@@ -6,6 +6,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { extractHeadlessConversationId, isUnsupportedWinCmdShim } from "./cli-surface.mjs";
 import { evaluateWatcherTriage, resolveWatcherDecisionEnabled } from "./mail-decision.mjs";
 import {
   normalizeWorkspacePath,
@@ -534,13 +535,36 @@ function sendHerdrSummaryToast(ctx) {
   return sendHerdrToastSafe({ herdrBin: opts.herdrBin, cwd, title: `Agent Mail (${config.agent})`, body, spawnImpl });
 }
 
-export async function runHerdrMode(ctx) {
-  const { opts, config, cwd, platform, spawnImpl, batch, summaries } = ctx;
+function buildHerdrCmdShimError(herdrBin, summaries) {
+  return {
+    silent: false,
+    status: "herdr_failed",
+    output: {
+      event: "agent_mail_herdr_failed",
+      reason: "unsupported_cmd_shim",
+      bin: herdrBin,
+      hint: "Pass an .exe binary path to --herdr-bin on Windows (cmd/bat shims are blocked under shell: false).",
+      messages: summaries,
+    },
+    exitCode: 1,
+  };
+}
+
+function checkHerdrPreconditions(ctx) {
+  const { opts, platform, summaries } = ctx;
   if (opts.herdrSubmit) {
     const rl = checkRateLimit({ ...ctx, cooldownMs: opts.cooldownMs, maxPerHour: opts.maxPerHour });
     if (rl.limited) return rl.result;
   }
+  if (isUnsupportedWinCmdShim(platform, opts.herdrBin)) return buildHerdrCmdShimError(opts.herdrBin, summaries);
+  return null;
+}
 
+export async function runHerdrMode(ctx) {
+  const early = checkHerdrPreconditions(ctx);
+  if (early) return early;
+
+  const { opts, config, cwd, platform, spawnImpl, batch, summaries } = ctx;
   const target = findHerdrTargetPane({ herdrBin: opts.herdrBin, herdrPane: opts.herdrPane, cwd, platform, spawnImpl });
   if (!target.ok) return handleMissingHerdrPane(ctx, target.reason);
 
@@ -594,6 +618,12 @@ function formatDispatchError(run) {
   return run.error ? redactSecretsSingleLine(run.error.message || run.error, 240, { tail: true }) : null;
 }
 
+function attachOptionalHeadlessConvId(output, cliJsonOutput, failed, stdout) {
+  if (!cliJsonOutput || failed) return;
+  const convId = extractHeadlessConversationId(stdout);
+  if (convId) output.conversationId = convId;
+}
+
 function buildDispatchOutput(ctx, runState) {
   const { failed, dispatchBin, execCwd, run, wtInfo, worktreeCleaned } = runState;
   const output = {
@@ -607,6 +637,7 @@ function buildDispatchOutput(ctx, runState) {
     ...ctx.triageExtras,
     messages: ctx.summaries,
   };
+  attachOptionalHeadlessConvId(output, ctx.opts.cliJsonOutput, failed, run.stdout);
   if (wtInfo) {
     output.worktreePath = wtInfo.wtPath;
     output.worktreeCleaned = worktreeCleaned;

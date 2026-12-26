@@ -25,6 +25,30 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 export const DEFAULT_CONVERSATION_MODEL = "flash";
 export const DEFAULT_CONVERSATION_TAGS = Object.freeze(["agent-mail", "hq-dispatch"]);
+export const VALID_SURFACES = Object.freeze([
+  "ide-conversation",
+  "cli-server",
+  "cli-herdr",
+  "cli-dispatch",
+  "remote-mail",
+]);
+const VALID_SURFACE_SET = new Set(VALID_SURFACES);
+
+export function normalizeSurface(raw) {
+  const s = String(raw ?? "")
+    .trim()
+    .toLowerCase();
+  return VALID_SURFACE_SET.has(s) ? s : "";
+}
+
+export function inferWorkspaceSurface(rawSurface, conversationProjectId) {
+  const explicit = normalizeSurface(rawSurface);
+  if (explicit) return { surface: explicit, surfaceExplicit: true };
+  return {
+    surface: conversationProjectId ? "ide-conversation" : "cli-dispatch",
+    surfaceExplicit: false,
+  };
+}
 
 function pushTrimmedString(out, value) {
   if (typeof value === "string" && value.trim()) out.push(value.trim());
@@ -353,6 +377,11 @@ function normalizeConversationTags(raw) {
   return out.length > 0 ? out : [...DEFAULT_CONVERSATION_TAGS];
 }
 
+function normalizeOptionalCliModel(raw) {
+  const candidate = String(raw ?? "").trim();
+  return candidate && SAFE_MODEL_ID_RE.test(candidate) ? candidate : "";
+}
+
 function resolveConversationFields(ctx) {
   const conversationProjectId = resolveTrustedConversationField(
     ctx,
@@ -371,7 +400,13 @@ function resolveConversationFields(ctx) {
   );
   const rawModel = resolveTrustedConversationRaw(ctx, "AGY_AGENT_MAIL_CONVERSATION_MODEL", "conversationModel");
   const rawTags = resolveTrustedConversationRaw(ctx, "AGY_AGENT_MAIL_CONVERSATION_TAGS", "conversationTags");
+  const rawSurface = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_SURFACE", "surface");
+  const rawCliModel = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_CLI_MODEL", "cliModel");
+  const { surface, surfaceExplicit } = inferWorkspaceSurface(rawSurface, conversationProjectId);
   return {
+    surface,
+    surfaceExplicit,
+    cliModel: normalizeOptionalCliModel(rawCliModel),
     conversationProjectId,
     conversationEnvironmentId: conversationProjectId ? rawEnvId : "",
     conversationAnchorId,

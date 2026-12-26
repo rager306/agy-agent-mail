@@ -7,15 +7,18 @@
  * anti-race `RUN_STATE_IDLE` checks, and `dispatchAllowedFrom` / `dispatchRequireTag` gates.
  */
 
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  createConversation,
-  getConversation,
-  isConversationBusy,
-  listConversations,
-  resolveConversationEnv,
-} from "./conv-client.mjs";
+  formatCliServerRunState,
+  matchHerdrWorkspacePane,
+  probeAgyConversations,
+  probeCliServer,
+  probeHerdrSnapshot,
+} from "./cli-surface.mjs";
+import { getConversation, isConversationBusy, listConversations, resolveConversationEnv } from "./conv-client.mjs";
+import { executeSurfaceDispatch, failDispatch } from "./conv-dispatch.mjs";
 import {
   attachStdoutEpipeHandler,
   classifyInbox,
@@ -23,22 +26,18 @@ import {
   fetchInbox,
   listConfiguredWorkspaces,
   loadAgentMailConfig,
+  normalizeSurface,
   normalizeWorkspacePath,
   sanitizeSingleLine,
+  VALID_SURFACES,
 } from "./mail-lib.mjs";
-import { applyExecutionGate, buildDispatchPrompt, SAFE_CONV_MODEL_RE, summarizeMessage } from "./watcher-args.mjs";
-import {
-  buildConversationTags,
-  buildConversationTitle,
-  checkConversationBusy,
-  DEFAULT_CLI_PROJECT_ID,
-  resolveEffectiveEnvironmentId,
-  validateTargetProjectId,
-} from "./watcher-conversation.mjs";
+import { PRINT_TIMEOUT_RE, SAFE_CONV_MODEL_RE, VALID_AGY_MODES, VALID_HARNESSES } from "./watcher-args.mjs";
+import { DEFAULT_CLI_PROJECT_ID } from "./watcher-conversation.mjs";
 
 const TABLE_COLUMNS = [
   { key: "workspace", label: "workspace", max: 28 },
   { key: "agent", label: "agent", max: 18 },
+  { key: "surface", label: "surface", max: 16 },
   { key: "projectId", label: "projectId", max: 20 },
   { key: "active_conv", label: "active_conv", max: 14 },
   { key: "runState", label: "runState", max: 18 },
@@ -53,10 +52,22 @@ function createDefaultStatusOpts() {
     configPath: "",
     allWorkspaces: false,
     workspace: "",
+    surface: "",
+    invalidSurface: "",
     messageId: "",
     model: "",
+    cliModel: "",
     projectId: "",
     anchorId: "",
+    agyBin: "agy",
+    agyMode: "",
+    printTimeout: "",
+    harness: "agy",
+    ompBin: "omp",
+    herdrBin: "herdr",
+    herdrPane: "",
+    herdrSubmit: false,
+    cliFallbackDispatch: false,
     allowFrom: [],
     requireTag: "",
     allowDefaultProject: false,
@@ -109,6 +120,15 @@ const BOOL_SETTERS = {
   "--allow-default-project": (o) => {
     o.allowDefaultProject = true;
   },
+  "--cli-fallback-dispatch": (o) => {
+    o.cliFallbackDispatch = true;
+  },
+  "--herdr-submit": (o) => {
+    o.herdrSubmit = true;
+  },
+  "--herdr-stage": (o) => {
+    o.herdrSubmit = false;
+  },
 };
 
 const VALUE_SETTERS = {
@@ -118,6 +138,16 @@ const VALUE_SETTERS = {
   "--workspace": (o, v) => {
     o.workspace = String(v).trim();
   },
+  "--surface": (o, v) => {
+    const raw = String(v).trim();
+    const s = normalizeSurface(raw);
+    if (s) {
+      o.surface = s;
+      o.invalidSurface = "";
+    } else {
+      o.invalidSurface = raw;
+    }
+  },
   "--message-id": (o, v) => {
     o.messageId = String(v).trim();
   },
@@ -125,11 +155,39 @@ const VALUE_SETTERS = {
     const val = String(v).trim();
     if (SAFE_CONV_MODEL_RE.test(val)) o.model = val;
   },
+  "--cli-model": (o, v) => {
+    const val = String(v).trim();
+    if (SAFE_CONV_MODEL_RE.test(val)) o.cliModel = val;
+  },
   "--project-id": (o, v) => {
     o.projectId = String(v).trim();
   },
   "--anchor-id": (o, v) => {
     o.anchorId = String(v).trim();
+  },
+  "--agy-bin": (o, v) => {
+    o.agyBin = String(v).trim();
+  },
+  "--agy-mode": (o, v) => {
+    const m = String(v).trim().toLowerCase();
+    if (VALID_AGY_MODES.has(m)) o.agyMode = m;
+  },
+  "--print-timeout": (o, v) => {
+    const val = String(v).trim();
+    if (PRINT_TIMEOUT_RE.test(val)) o.printTimeout = val;
+  },
+  "--harness": (o, v) => {
+    const h = String(v).trim().toLowerCase();
+    if (VALID_HARNESSES.has(h)) o.harness = h;
+  },
+  "--omp-bin": (o, v) => {
+    o.ompBin = String(v).trim();
+  },
+  "--herdr-bin": (o, v) => {
+    o.herdrBin = String(v).trim();
+  },
+  "--herdr-pane": (o, v) => {
+    o.herdrPane = String(v).trim();
   },
   "--allow-from": (o, v) => {
     o.allowFrom.push(...splitCsv(v));
@@ -206,7 +264,34 @@ function filterListedWorkspaces(listed, opts, platform) {
   return filtered.length > 0 ? { sourcePath: listed.sourcePath, workspaces: filtered } : null;
 }
 
-function resolveTargetWorkspaces(opts, env, deps) {
+function buildInvalidSurfaceResult(invalidSurface) {
+  return {
+    ok: false,
+    exitCode: 2,
+    output: {
+      event: "agent_mail_conv_invalid_args",
+      reason: "unsupported_surface",
+      surface: invalidSurface,
+      supported: [...VALID_SURFACES],
+    },
+  };
+}
+
+function isExistingWorkspaceDir(selector) {
+  try {
+    return fs.statSync(path.resolve(selector)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function shouldRejectUnknownWorkspace(requireExisting, workspace, listedCount) {
+  if (!requireExisting || !workspace) return false;
+  if (listedCount === 0) return false;
+  return !isExistingWorkspaceDir(workspace);
+}
+
+function resolveTargetWorkspaces(opts, env, deps, requireExistingOnUnmatched = false) {
   const platform = deps.platform ?? process.platform;
   const listed = listConfiguredWorkspaces({
     configPath: opts.configPath || undefined,
@@ -217,6 +302,9 @@ function resolveTargetWorkspaces(opts, env, deps) {
   });
   const matched = filterListedWorkspaces(listed, opts, platform);
   if (matched) return matched;
+  if (shouldRejectUnknownWorkspace(requireExistingOnUnmatched, opts.workspace, listed.workspaces.length)) {
+    return { sourcePath: listed.sourcePath, workspaces: [] };
+  }
   return loadSingleWorkspaceEntry(opts.workspace || deps.cwd || process.cwd(), opts, env, deps);
 }
 
@@ -349,18 +437,78 @@ function formatMailCount(mail, field) {
   return mail.ok ? mail[field] : "err";
 }
 
+function lookupAnchorRow(cliConvs, anchorId) {
+  if (!cliConvs?.ok || !anchorId) return null;
+  return cliConvs.byId.get(anchorId.toLowerCase()) || null;
+}
+
+function buildIdeSurfaceCells(config, probes) {
+  const conv = probes.lsOk && probes.lsData ? selectWorkspaceConversation(config, probes.lsData) : null;
+  return {
+    active_conv: conv ? conv.id : "-",
+    runState: resolveRowRunState(probes.lsOk, probes.lsError, conv),
+    updated: conv ? shortTimestamp(conv.state.updateTime) : "-",
+  };
+}
+
+const ANCHOR_CLI_SURFACES = new Set(["cli-server", "cli-dispatch"]);
+
+function resolveCliServerConvId(cliServer, anchorRow, anchorId) {
+  const turnId = cliServer?.activeTurnIds?.[0];
+  if (turnId) return turnId;
+  if (anchorRow?.id) return anchorRow.id;
+  return anchorId || "-";
+}
+
+function buildCliServerCells(config, probes) {
+  const anchorRow = lookupAnchorRow(probes.cliConvs, config.conversationAnchorId);
+  return {
+    active_conv: resolveCliServerConvId(probes.cliServer, anchorRow, config.conversationAnchorId),
+    runState: formatCliServerRunState(probes.cliServer),
+    updated: anchorRow?.modified || "-",
+  };
+}
+
+function buildHerdrSurfaceCells(ws, probes, platform) {
+  const dir = ws.config.workspaceDir || ws.workspaceKey;
+  const hit = matchHerdrWorkspacePane(probes.herdr, dir, platform);
+  return {
+    active_conv: hit.conversationId || hit.paneId || "-",
+    runState: hit.status,
+    updated: "-",
+  };
+}
+
+function buildCliDispatchCells(config, probes) {
+  const anchorRow = lookupAnchorRow(probes.cliConvs, config.conversationAnchorId);
+  const runState = anchorRow ? (anchorRow.status === "active" ? "OPEN" : "IDLE") : "HEADLESS";
+  return {
+    active_conv: anchorRow?.id || config.conversationAnchorId || "-",
+    runState,
+    updated: anchorRow?.modified || "-",
+  };
+}
+
+function resolveSurfaceCells(ws, surface, probes, platform) {
+  if (surface === "remote-mail") return { active_conv: "-", runState: "REMOTE_MAIL", updated: "-" };
+  if (surface === "ide-conversation") return buildIdeSurfaceCells(ws.config, probes);
+  if (surface === "cli-server") return buildCliServerCells(ws.config, probes);
+  if (surface === "cli-herdr") return buildHerdrSurfaceCells(ws, probes, platform);
+  return buildCliDispatchCells(ws.config, probes);
+}
+
 function buildStatusRow(params) {
-  const { ws, inboxMap, lsOk, lsError, lsData } = params;
+  const { ws, inboxMap, probes, platform } = params;
   const { workspaceKey, config } = ws;
+  const surface = config.surface || "cli-dispatch";
   const mail = config.configured ? inboxMap.get(buildInboxKey(config)) : null;
-  const conv = lsOk && lsData ? selectWorkspaceConversation(config, lsData) : null;
+  const cells = resolveSurfaceCells(ws, surface, probes, platform);
   return {
     workspace: workspaceKey,
     agent: config.agent || "-",
+    surface,
     projectId: config.conversationProjectId || "-",
-    active_conv: conv ? conv.id : "-",
-    runState: resolveRowRunState(lsOk, lsError, conv),
-    updated: conv ? shortTimestamp(conv.state.updateTime) : "-",
+    ...cells,
     mail_unread: formatMailCount(mail, "unread"),
     mail_unacked: formatMailCount(mail, "unacked"),
   };
@@ -383,151 +531,109 @@ export function formatStatusTable(rows) {
   return [header, sep, ...body].join("\n");
 }
 
+function needsAnchorProbe(surface, config) {
+  return ANCHOR_CLI_SURFACES.has(surface) && Boolean(config.conversationAnchorId);
+}
+
+function inspectRequiredSurfaceProbes(workspaces) {
+  const ideWorkspaces = [];
+  let needsCliServer = false;
+  let needsCliConvs = false;
+  let needsHerdr = false;
+  for (const ws of workspaces) {
+    const surface = ws.config.surface || "cli-dispatch";
+    if (surface === "ide-conversation") ideWorkspaces.push(ws);
+    else if (surface === "cli-server") needsCliServer = true;
+    else if (surface === "cli-herdr") needsHerdr = true;
+    if (needsAnchorProbe(surface, ws.config)) needsCliConvs = true;
+  }
+  return { ideWorkspaces, needsCliServer, needsCliConvs, needsHerdr };
+}
+
+function buildCliServerSummary(probe) {
+  if (!probe) return null;
+  return {
+    ok: probe.ok,
+    status: probe.status,
+    runState: formatCliServerRunState(probe),
+    mode: probe.mode || "",
+    version: probe.version || "",
+    activeTurns: probe.activeTurns ?? 0,
+    activeTurnIds: probe.activeTurnIds || [],
+  };
+}
+
+function runNonIdeSurfaceProbes(req, opts, deps, probeCwd) {
+  const agySpec = { agyBin: opts.agyBin, cwd: probeCwd, spawnImpl: deps.spawnImpl, timeoutMs: opts.timeoutMs };
+  return {
+    cliServer: req.needsCliServer ? probeCliServer(agySpec) : null,
+    cliConvs: req.needsCliConvs ? probeAgyConversations(agySpec) : null,
+    herdr: req.needsHerdr
+      ? probeHerdrSnapshot({ herdrBin: opts.herdrBin, cwd: probeCwd, spawnImpl: deps.spawnImpl })
+      : null,
+  };
+}
+
+function buildLsStatusMeta(lsEnv, lsData) {
+  const lsOk = Boolean(lsEnv.ok && !lsData?.firstError);
+  const lsError = lsEnv.ok ? lsData?.firstError || "" : lsEnv.error;
+  return { lsOk, lsError };
+}
+
+function attachOptionalProbeSummaries(output, cliServer, herdr) {
+  if (cliServer) output.cliServer = buildCliServerSummary(cliServer);
+  if (herdr) output.herdr = { ok: herdr.ok, paneCount: herdr.panes.length };
+  return output;
+}
+
 export async function runStatusCommand(opts, env = process.env, deps = {}) {
+  if (opts.invalidSurface) return buildInvalidSurfaceResult(opts.invalidSurface);
+  const platform = deps.platform ?? process.platform;
   const { sourcePath, workspaces } = resolveTargetWorkspaces(opts, env, deps);
+  const req = inspectRequiredSurfaceProbes(workspaces);
   const convOpts = { env, fetchImpl: deps.convFetchImpl ?? deps.fetchImpl, timeoutMs: opts.timeoutMs };
   const lsEnv = resolveConversationEnv(convOpts);
+  const needsLsFetch = req.ideWorkspaces.length > 0 && lsEnv.ok;
 
   const [inboxMap, lsData] = await Promise.all([
     fetchDeduplicatedInboxes(workspaces, deps.fetchImpl),
-    lsEnv.ok ? fetchProjectConversationBuckets(convOpts, workspaces) : Promise.resolve(null),
+    needsLsFetch ? fetchProjectConversationBuckets(convOpts, req.ideWorkspaces) : Promise.resolve(null),
   ]);
 
-  const lsOk = Boolean(lsEnv.ok && !lsData?.firstError);
-  const lsError = lsEnv.ok ? lsData?.firstError || "" : lsEnv.error;
-  const rows = workspaces.map((ws) => buildStatusRow({ ws, inboxMap, lsOk, lsError, lsData }));
-  return {
-    ok: true,
-    exitCode: 0,
-    output: {
+  const nonIde = runNonIdeSurfaceProbes(req, opts, deps, deps.cwd || process.cwd());
+  const { lsOk, lsError } = buildLsStatusMeta(lsEnv, lsData);
+  const probes = { lsOk, lsError, lsData, ...nonIde };
+  const rows = workspaces.map((ws) => buildStatusRow({ ws, inboxMap, probes, platform }));
+  const output = attachOptionalProbeSummaries(
+    {
       event: "agent_mail_conv_status",
       sourcePath,
       ls: lsOk ? { ok: true } : { ok: false, error: lsError },
       count: rows.length,
       rows,
     },
-  };
-}
-
-function failDispatch(reason, extra = {}) {
-  return { ok: false, exitCode: 1, output: { event: "agent_mail_conv_dispatch_failed", reason, ...extra } };
+    nonIde.cliServer,
+    nonIde.herdr,
+  );
+  return { ok: true, exitCode: 0, output };
 }
 
 function resolveSingleDispatchWorkspace(opts, env, deps) {
   if (!opts.workspace) return { ok: false, reason: "missing_workspace" };
-  const { workspaces } = resolveTargetWorkspaces(opts, env, deps);
+  const { workspaces } = resolveTargetWorkspaces(opts, env, deps, true);
   if (workspaces.length > 0 && workspaces[0].config.configured) return { ok: true, ws: workspaces[0] };
   return { ok: false, reason: "workspace_not_found" };
 }
 
-async function fetchTargetInboxMessage(config, messageId, fetchImpl) {
-  const inbox = await fetchInbox(config, { limit: 50, includeBodies: false, fetchImpl });
-  if (!inbox.ok) return { ok: false, reason: "inbox_fetch_failed", detail: inbox.error };
-  const hit = inbox.messages.find((m) => String(m?.id ?? "").trim() === messageId);
-  return hit ? { ok: true, message: hit } : { ok: false, reason: "message_not_found", messageId };
-}
-
-function buildManualDispatchPayload(wsConfig, opts, msg, projectId) {
-  const model = opts.model || wsConfig.conversationModel;
-  const environmentId = resolveEffectiveEnvironmentId(wsConfig, projectId);
-  const payload = {
-    projectId,
-    title: buildConversationTitle([msg]),
-    model,
-    tags: buildConversationTags(wsConfig),
-    prompt: [{ text: buildDispatchPrompt(wsConfig, [msg]) }],
-  };
-  if (environmentId) payload.environmentId = environmentId;
-  return payload;
-}
-
-function prepareDispatchContext(opts, env, deps) {
+export async function runDispatchCommand(opts, env = process.env, deps = {}) {
+  if (opts.invalidSurface) return buildInvalidSurfaceResult(opts.invalidSurface);
   const msgId = String(opts.messageId || "").trim();
-  if (!/^\d+$/.test(msgId)) return { error: failDispatch("invalid_message_id", { messageId: msgId }) };
+  if (!/^\d+$/.test(msgId)) return failDispatch("invalid_message_id", { messageId: msgId });
 
   const resolved = resolveSingleDispatchWorkspace(opts, env, deps);
-  if (!resolved.ok) return { error: failDispatch(resolved.reason, { workspace: opts.workspace }) };
+  if (!resolved.ok) return failDispatch(resolved.reason, { workspace: opts.workspace });
 
-  const wsConfig = resolved.ws.config;
-  const projectId = opts.projectId || wsConfig.conversationProjectId;
-  const validProj = validateTargetProjectId(projectId, opts.allowDefaultProject);
-  if (!validProj.ok) return { error: failDispatch(validProj.reason, { workspace: resolved.ws.workspaceKey }) };
-
-  const convOpts = { env, fetchImpl: deps.convFetchImpl ?? deps.fetchImpl, timeoutMs: opts.timeoutMs };
-  const lsEnv = resolveConversationEnv(convOpts);
-  if (!lsEnv.ok) return { error: failDispatch("ls_unavailable", { error: lsEnv.error }) };
-
-  return {
-    msgId,
-    ws: resolved.ws,
-    wsConfig,
-    projectId,
-    anchorId: opts.anchorId || wsConfig.conversationAnchorId,
-    convOpts,
-  };
-}
-
-async function verifyDispatchMessageAndIdle(ctx, opts, deps) {
-  const msgRes = await fetchTargetInboxMessage(ctx.wsConfig, ctx.msgId, deps.fetchImpl);
-  if (!msgRes.ok) return { error: failDispatch(msgRes.reason, { detail: msgRes.detail, messageId: ctx.msgId }) };
-
-  const allowedFrom = opts.allowFrom.length > 0 ? opts.allowFrom : ctx.wsConfig.dispatchAllowedFrom;
-  const requireTag = opts.requireTag || ctx.wsConfig.dispatchRequireTag;
-  if (applyExecutionGate([msgRes.message], { allowedFrom, requireTag }).length === 0) {
-    return { error: failDispatch("execution_gate_rejected", { message: summarizeMessage(msgRes.message) }) };
-  }
-
-  const busy = await checkConversationBusy(ctx.convOpts, {
-    projectId: ctx.projectId,
-    anchorId: ctx.anchorId,
-    agent: ctx.wsConfig.agent,
-  });
-  if (!busy.ok) return { error: failDispatch("ls_unavailable", { error: busy.error, detail: busy.detail }) };
-  if (busy.busy) return { error: failDispatch("deferred_busy", { busyConversation: busy.busyConversation }) };
-  return { message: msgRes.message };
-}
-
-async function executeManualCreate(ctx, opts, message) {
-  const payload = buildManualDispatchPayload(ctx.wsConfig, opts, message, ctx.projectId);
-  if (opts.dryRun) {
-    return {
-      ok: true,
-      exitCode: 0,
-      output: {
-        event: "agent_mail_conv_dispatch_dry_run",
-        workspace: ctx.ws.workspaceKey,
-        agent: ctx.wsConfig.agent,
-        payload,
-        message: summarizeMessage(message),
-      },
-    };
-  }
-
-  const created = await createConversation(ctx.convOpts, payload);
-  if (!created.ok) return failDispatch(created.error, { detail: created.detail || created.error });
-  return {
-    ok: true,
-    exitCode: 0,
-    output: {
-      event: "agent_mail_conv_dispatched",
-      workspace: ctx.ws.workspaceKey,
-      agent: ctx.wsConfig.agent,
-      conversationId: created.conversation.id,
-      projectId: created.conversation.metadata.projectId || ctx.projectId,
-      title: created.conversation.annotations.title || payload.title,
-      model: payload.model,
-      tags: payload.tags,
-      message: summarizeMessage(message),
-    },
-  };
-}
-
-export async function runDispatchCommand(opts, env = process.env, deps = {}) {
-  const ctx = prepareDispatchContext(opts, env, deps);
-  if (ctx.error) return ctx.error;
-  const verified = await verifyDispatchMessageAndIdle(ctx, opts, deps);
-  if (verified.error) return verified.error;
-  return executeManualCreate(ctx, opts, verified.message);
+  return executeSurfaceDispatch({ msgId, ws: resolved.ws, wsConfig: resolved.ws.config, env, deps }, opts);
 }
 
 export function printConvStatusHelp() {
@@ -535,26 +641,43 @@ export function printConvStatusHelp() {
     [
       "Usage:",
       "  node scripts/conv-status.mjs [status] [--config <file>] [--all-workspaces] [--workspace <path|agent>] [--json]",
-      "  node scripts/conv-status.mjs dispatch --workspace <path|agent> --message-id <ID> [--model <model>] [--dry-run]",
+      "  node scripts/conv-status.mjs dispatch --workspace <path|agent> --message-id <ID> [--surface <surface>] [--dry-run]",
       "",
       "Options:",
       "  --config <file>           Explicit agent-mail.json config path",
       "  --all-workspaces          Show all workspaces declared in the global config (default: current cwd)",
       "  --workspace <path|agent>  Target workspace path, basename, or agent name",
+      "  --surface <surface>       Override surface (ide-conversation|cli-server|cli-herdr|cli-dispatch|remote-mail)",
       "  --message-id <ID>         Message ID to dispatch (required for dispatch)",
-      "  --model <model>           Model alias/ID for CreateConversation (default: flash)",
-      "  --project-id <id>         Override target Antigravity projectId",
+      "  --model <model>           Model alias/ID (CreateConversation default: flash; explicit override for CLI)",
+      "  --cli-model <model>       Explicit --model ID for agy -p (cli-server/cli-dispatch)",
+      "  --cli-fallback-dispatch   In cli-server dispatch, fall back to agy -p when server inactive",
+      "  --agy-bin <bin>           Antigravity CLI binary (default: agy)",
+      "  --agy-mode <mode>         Pass --mode <accept-edits|auto|plan> to agy -p",
+      "  --print-timeout <dur>     Pass --print-timeout <duration> to agy -p",
+      "  --harness <agy|omp>       Headless harness for cli-dispatch (default: agy)",
+      "  --omp-bin <bin>           oh-my-pi CLI binary (default: omp)",
+      "  --herdr-bin <bin>         Herdr CLI binary (default: herdr)",
+      "  --herdr-pane <paneId>     Explicit Herdr pane ID for cli-herdr dispatch",
+      "  --herdr-stage             Stage prompt in Herdr pane without submitting (default)",
+      "  --herdr-submit            Submit prompt via herdr agent prompt",
+      "  --project-id <id>         Override target Antigravity projectId (ide-conversation)",
       "  --anchor-id <id>          Override target Antigravity anchor conversationId",
       "  --allow-from <a,b>        Override allowed sender list for dispatch gate",
       "  --require-tag <tag>       Override required tag (e.g. [GO]) for dispatch gate",
       "  --allow-default-project   Allow CreateConversation on default-cli-project",
       "  --timeout-ms <ms>         Per-request timeout 200..15000 (default: 5000)",
-      "  --dry-run                 Preview CreateConversation payload without calling LS",
+      "  --dry-run                 Preview dispatch payload/command without executing",
       "  --json                    Emit machine-readable JSON",
       "  -h, --help                Show this help",
       "",
     ].join("\n"),
   );
+}
+
+function shouldPrintStatusTable(opts, result) {
+  if (!result.ok || opts.json) return false;
+  return opts.command === "status";
 }
 
 export async function runConvStatusCli(argv = process.argv.slice(2)) {
@@ -569,9 +692,12 @@ export async function runConvStatusCli(argv = process.argv.slice(2)) {
       ? await runDispatchCommand(opts, process.env)
       : await runStatusCommand(opts, process.env);
 
-  if (opts.command === "status" && !opts.json) {
-    if (!result.output.ls.ok) {
-      process.stderr.write(`Note: Antigravity LS unavailable (${result.output.ls.error}); showing mail state only.\n`);
+  if (shouldPrintStatusTable(opts, result)) {
+    const hasIdeRows = result.output.rows.some((r) => r.surface === "ide-conversation");
+    if (hasIdeRows && !result.output.ls.ok) {
+      process.stderr.write(
+        `Note: Antigravity LS unavailable (${result.output.ls.error}); showing mail state for IDE rows.\n`,
+      );
     }
     process.stdout.write(`${formatStatusTable(result.output.rows)}\n`);
     return result.exitCode;

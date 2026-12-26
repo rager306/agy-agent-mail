@@ -86,28 +86,32 @@ Run `scripts/mail-watcher.mjs` from a Linux `systemd` user timer or Windows Task
   Deduplicates `seenIds`, ignores self-authored messages, acquires an ownership-tokenized PID lockfile, enforces sender/tag gates, cooldown, and hourly caps, runs `agy` or `omp` with `shell: false` inside an optional isolated detached git worktree, and automatically posts `[FAILED]` / `[STALLED]` back to Agent Mail (with redacted stderr + preserved worktree path) plus `webhookUrl` on non-zero exit or timeout. Note: in `oh-my-pi`, configure the `agent-mail` MCP server in `~/.omp/agent/mcp.json` so the agent can call `fetch_inbox` / `acknowledge_message` / `reply_message`.
 - **Opt-in `gemini-decision-2` triage (`--decision-triage` / `AGY_AGENT_MAIL_DECISION_TRIAGE=on` or `mailWatcher.enabled: true` in `~/.gemini/config/decision.json`):** runs strictly after `allowFrom`/`requireTag` gates to block prompt-injection messages fail-closed (`agent_mail_injection_blocked` + webhook), downgrade low-priority non-`ack_required` chatter to `notify_only`/`ignore`, and fail open to deterministic watcher behavior on API errors or timeouts.
 
-## 6. Native Antigravity `ConversationService` Channel (`v1.5.0`)
+## 6. Surface-Aware Routing & Native Antigravity Channels (`v1.5.0`–`v1.6.0`)
 
-Separate roles cleanly: **Agent Mail = durable cross-repo contracts & ACK audit**, **Antigravity `ConversationService` = live run state, anchor annotations, and observable wake-ups** (local loopback Connect HTTP+JSON API using env-only `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`).
+Separate roles cleanly: **Agent Mail = durable cross-repo contracts & ACK audit**, **workspace `surface` = live status and transport selection**.
 
-- **Security invariants (`scripts/conv-client.mjs`):**
-  - Strict 4-method allowlist (`ListConversations`, `GetConversation`, `CreateConversation`, `UpdateConversation`); `DeleteConversation` is never implemented or callable.
-  - Loopback-only host validation (`127.0.0.1`, `localhost`, `[::1]`) prevents CSRF token exfiltration; active CSRF token values are scrubbed from all errors/logs and never read from JSON configs.
-  - `conversationProjectId`, `conversationEnvironmentId`, and `conversationAnchorId` are accepted only from user-global `~/.gemini/config/agent-mail.json` (or explicit `--config`, CLI flags, or `AGY_AGENT_MAIL_CONVERSATION_*` env) — ignored in implicit `.agents/agent-mail.json`.
-- **Watcher `--mode conversation`:**
+- **Workspace `surface` field** (accepted only from user-global `~/.gemini/config/agent-mail.json`, explicit `--config`, or `AGY_AGENT_MAIL_SURFACE` — ignored in untrusted `.agents/agent-mail.json`; auto-inferred as `ide-conversation` when `conversationProjectId` is set, else `cli-dispatch`):
+  - **`ide-conversation`** — Antigravity IDE/App `ConversationService` (`ANTIGRAVITY_LS_ADDRESS` loopback-only, env-only `ANTIGRAVITY_CSRF_TOKEN`, strict 4-method allowlist; `DeleteConversation` unimplemented).
+  - **`cli-server`** — Official `agy server status` health/active-turn pre-flight (`SERVER_RUNNING` / `SERVER_BUSY` / `SERVER_INACTIVE` / `SERVER_UNREACHABLE`) + `agy conversations list --limit 0` anchor visibility; dispatches via standalone `agy -p --output-format json` (`shell: false`, capturing `conversation_id`, never passing unsupported `--server -p`) with opt-in `--cli-fallback-dispatch` or `--conversation-fallback-notify` when inactive.
+  - **`cli-herdr`** — Batched `herdr agent list` / `herdr pane list` status (`HERDR_WORKING` / `HERDR_IDLE` + `agent_session.value`) and stage/submit routing.
+  - **`cli-dispatch`** — Headless `agy -p --output-format json` or `omp -p` (honoring optional trusted `cliModel` / `--cli-model` without forwarding `"flash"`).
+  - **`remote-mail`** — Remote host workspace: shows Agent Mail unread/unacked counts in `conv-status.mjs` and fails closed (`remote_host_mail_only`) on any local dispatch attempt.
+- **Watcher modes (`--mode conversation`, `--mode cli-server`, `--mode auto`):**
   ```bash
-  # Default safe stage/preview mode (no CreateConversation, seenIds preserved)
-  node scripts/mail-watcher.mjs --cwd /path/to/repo --mode conversation
+  # Surface-aware routing using each workspace's configured surface
+  node scripts/mail-watcher.mjs --cwd /path/to/repo --mode auto --cli-fallback-dispatch
 
-  # Opt-in observable creation + anchor escalation annotation
+  # Explicit CLI server watcher mode
+  node scripts/mail-watcher.mjs --cwd /path/to/repo --mode cli-server --conversation-fallback-notify
+
+  # IDE ConversationService mode (safe stage default; opt-in create + anchor annotate)
   node scripts/mail-watcher.mjs --cwd /path/to/repo --mode conversation --conversation-create --conversation-annotate --conversation-fallback-notify
   ```
-  Reuses `dispatchAllowedFrom`, `dispatchRequireTag`, `gemini-decision-2` triage, cooldown, `maxPerHour`, and PID locking; defers cleanly (`deferred_busy`, `seenIds` untouched) when the anchor or a workspace-tagged (`["agent-mail", config.agent]`) conversation is `RUN_STATE_RUNNING` or `RUN_STATE_CANCELLING`; fails closed when `conversationProjectId` is missing or `"default-cli-project"` unless `--allow-default-project` is passed; merges `needs-attention` + `starred: true` into `annotations.tags` without clobbering existing tags.
 - **Coordinator CLI (`scripts/conv-status.mjs`):**
   ```bash
-  # Cross-workspace runState + non-consuming Agent Mail unread/unacked table
+  # Cross-workspace surface + runState + non-consuming Agent Mail table
   node scripts/conv-status.mjs --all-workspaces
 
-  # Manual observable dispatch for one gated [GO] message
-  node scripts/conv-status.mjs dispatch --workspace worker-a --message-id 100 --model flash --dry-run
+  # Surface-aware manual dispatch for one gated [GO] message
+  node scripts/conv-status.mjs dispatch --workspace worker-a --message-id 100 --dry-run
   ```

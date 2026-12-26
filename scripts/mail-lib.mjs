@@ -7,10 +7,13 @@ export {
   collectWorkspaceCandidates,
   DEFAULT_CONVERSATION_MODEL,
   DEFAULT_CONVERSATION_TAGS,
+  inferWorkspaceSurface,
   listConfiguredWorkspaces,
   loadAgentMailConfig,
   matchGlobalWorkspaceEntry,
+  normalizeSurface,
   resolveGitWorktreeParent,
+  VALID_SURFACES,
 } from "./mail-config.mjs";
 export {
   buildActionableSignature,

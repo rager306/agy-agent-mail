@@ -1,0 +1,448 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  extractHeadlessConversationId,
+  formatCliServerRunState,
+  parseAgyConversationsList,
+  parseAgyServerStatus,
+} from "../scripts/cli-surface.mjs";
+import {
+  formatStatusTable,
+  parseConvStatusArgs,
+  runDispatchCommand,
+  runStatusCommand,
+} from "../scripts/conv-status.mjs";
+import { loadAgentMailConfig } from "../scripts/mail-lib.mjs";
+import { parseWatcherArgs, runWatcherOnce } from "../scripts/mail-watcher.mjs";
+
+const SAMPLE_SERVER_RUNNING = [
+  "Status: running",
+  "PID: 1429083",
+  "Address: http://127.0.0.1:27737",
+  "Mode: local",
+  "Version: 1.6.4",
+  "Auth: ok",
+  "Active turns: 0",
+].join("\n");
+
+const SAMPLE_SERVER_BUSY = [
+  "Status: running",
+  "PID: 1429083",
+  "Mode: remote-control",
+  "Version: 1.6.4",
+  "Active turns: 2",
+  "  - 11111111-2222-3333-4444-555555555555 (working)",
+  "  - aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee (working)",
+].join("\n");
+
+const SAMPLE_CONVS_LIST = [
+  "Saved conversations: 2 (total 140.2 MB)",
+  "",
+  "ID                                    SIZE      MODIFIED          STATUS  TITLE",
+  "11111111-2222-3333-4444-555555555555  139.6 MB  2026-12-26 15:51  active  Active CLI Session",
+  "22222222-3333-4444-5555-666666666666  640.0 KB  2026-12-25 09:20  idle    Idle CLI Session",
+].join("\n");
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeIsolatedEnv(homeDir, extra = {}) {
+  return {
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    GEMINI_HOME: path.join(homeDir, ".gemini"),
+    PI_CODING_AGENT_DIR: path.join(homeDir, ".omp", "agent"),
+    AGY_AGENT_MAIL_DATA_DIR: path.join(homeDir, "data"),
+    ...extra,
+  };
+}
+
+function writeJson(res, status, payload) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(payload));
+}
+
+async function readJsonRequest(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+}
+
+function handleMailRpc(body, messagesByAgent) {
+  const tool = body.params?.name;
+  if (tool !== "fetch_inbox") return { jsonrpc: "2.0", id: body.id, result: { ok: true } };
+  const agent = body.params?.arguments?.agent_name;
+  const list = messagesByAgent.get(agent) || [];
+  return {
+    jsonrpc: "2.0",
+    id: body.id,
+    result: { content: [{ type: "text", text: JSON.stringify(list) }] },
+  };
+}
+
+async function startMailMockServer(messagesByAgent) {
+  const server = http.createServer(async (req, res) => {
+    const body = await readJsonRequest(req);
+    writeJson(res, 200, handleMailRpc(body, messagesByAgent));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+function okSpawn(stdout) {
+  return { status: 0, stdout, stderr: "" };
+}
+
+function routeAgySpawn(args, state) {
+  if (args[0] === "server") return okSpawn(state.serverStatusStdout);
+  if (args[0] === "conversations") return okSpawn(state.convsListStdout ?? SAMPLE_CONVS_LIST);
+  if (args.includes("--prompt")) {
+    const id = state.createdConvId || "99999999-aaaa-bbbb-cccc-dddddddddddd";
+    return okSpawn(JSON.stringify({ conversation_id: id, status: "SUCCESS" }));
+  }
+  return okSpawn("");
+}
+
+function routeHerdrSpawn(args, state) {
+  if (args[0] === "agent" && args[1] === "list") {
+    return okSpawn(JSON.stringify({ result: { agents: state.herdrAgents || [] } }));
+  }
+  if (args[0] === "pane" && args[1] === "list") {
+    return okSpawn(JSON.stringify({ result: { panes: state.herdrPanes || [] } }));
+  }
+  return okSpawn('{"ok":true}');
+}
+
+function createSpawnMock(state) {
+  const calls = [];
+  const spawnImpl = (bin, args, options) => {
+    calls.push({ bin, args, cwd: options?.cwd, shell: options?.shell });
+    if (bin === "agy") return routeAgySpawn(args, state);
+    if (bin === "herdr") return routeHerdrSpawn(args, state);
+    return okSpawn("");
+  };
+  return { calls, spawnImpl };
+}
+
+function writeGlobalMailConfig(homeDir, mailUrl, workspaces) {
+  fs.mkdirSync(path.join(homeDir, ".gemini", "config"), { recursive: true });
+  fs.writeFileSync(
+    path.join(homeDir, ".gemini", "config", "agent-mail.json"),
+    JSON.stringify({
+      serverUrl: `${mailUrl}/mcp/`,
+      hubProject: "/workspace/hub",
+      dispatchAllowedFrom: ["coord"],
+      dispatchRequireTag: "[GO]",
+      workspaces,
+    }),
+  );
+}
+
+test("cli-surface parsers handle running, busy, inactive, unreachable, conversations list, and JSON envelope", () => {
+  const running = parseAgyServerStatus(SAMPLE_SERVER_RUNNING);
+  assert.equal(running.status, "running");
+  assert.equal(running.pid, 1429083);
+  assert.equal(running.mode, "local");
+  assert.equal(running.version, "1.6.4");
+  assert.equal(running.activeTurns, 0);
+  assert.equal(formatCliServerRunState({ ok: true, ...running }), "SERVER_RUNNING");
+
+  const busy = parseAgyServerStatus(SAMPLE_SERVER_BUSY);
+  assert.equal(busy.activeTurns, 2);
+  assert.equal(busy.activeTurnIds.length, 2);
+  assert.equal(formatCliServerRunState({ ok: true, ...busy }), "SERVER_BUSY");
+
+  assert.equal(formatCliServerRunState({ ok: true, ...parseAgyServerStatus("Status: inactive\n") }), "SERVER_INACTIVE");
+  assert.equal(
+    formatCliServerRunState({ ok: true, ...parseAgyServerStatus("Status: unreachable\n") }),
+    "SERVER_UNREACHABLE",
+  );
+
+  const list = parseAgyConversationsList(SAMPLE_CONVS_LIST);
+  assert.equal(list.totalSaved, 2);
+  assert.equal(list.byId.get("11111111-2222-3333-4444-555555555555").status, "active");
+  assert.equal(list.byId.get("22222222-3333-4444-5555-666666666666").status, "idle");
+
+  assert.equal(extractHeadlessConversationId('{"conversation_id":"conv-json-1","status":"SUCCESS"}'), "conv-json-1");
+  assert.equal(
+    extractHeadlessConversationId('{"event":"start"}\n{"conversation_id":"conv-ndjson-2"}'),
+    "conv-ndjson-2",
+  );
+});
+
+test("mail-config isolates surface and cliModel from untrusted repo config and infers defaults cleanly", (t) => {
+  const homeDir = makeTempDir("agy-surface-cfg-");
+  const repoRemote = path.join(homeDir, "repo-remote");
+  const repoIde = path.join(homeDir, "repo-ide");
+  const repoCli = path.join(homeDir, "repo-cli");
+  for (const dir of [repoRemote, repoIde, repoCli]) fs.mkdirSync(path.join(dir, ".agents"), { recursive: true });
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+
+  writeGlobalMailConfig(homeDir, "http://127.0.0.1:8765", {
+    [repoRemote]: { agent: "remote-a", surface: "remote-mail", cliModel: "gemini-helium-high" },
+    [repoIde]: { agent: "ide-a", conversationProjectId: "proj-1" },
+    [repoCli]: { agent: "cli-a", surface: "not-a-valid-surface" },
+  });
+  fs.writeFileSync(
+    path.join(repoRemote, ".agents", "agent-mail.json"),
+    JSON.stringify({ surface: "cli-dispatch", cliModel: "evil-model" }),
+  );
+
+  const env = makeIsolatedEnv(homeDir);
+  const remoteCfg = loadAgentMailConfig({ cwd: repoRemote, env, homeDir });
+  assert.equal(remoteCfg.surface, "remote-mail");
+  assert.equal(remoteCfg.surfaceExplicit, true);
+  assert.equal(remoteCfg.cliModel, "gemini-helium-high");
+
+  const ideCfg = loadAgentMailConfig({ cwd: repoIde, env, homeDir });
+  assert.equal(ideCfg.surface, "ide-conversation");
+  assert.equal(ideCfg.surfaceExplicit, false);
+
+  const cliCfg = loadAgentMailConfig({ cwd: repoCli, env, homeDir });
+  assert.equal(cliCfg.surface, "cli-dispatch");
+  assert.equal(cliCfg.surfaceExplicit, false);
+
+  const envOverride = loadAgentMailConfig({
+    cwd: repoCli,
+    env: { ...env, AGY_AGENT_MAIL_SURFACE: "cli-server" },
+    homeDir,
+  });
+  assert.equal(envOverride.surface, "cli-server");
+  assert.equal(envOverride.surfaceExplicit, true);
+});
+
+async function setupMultiSurfaceStatusFixture(t) {
+  const homeDir = makeTempDir("agy-surface-status-");
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+
+  const inbox = new Map([
+    ["srv-a", [{ id: 10, from: "coord", subject: "[GO] Server task", importance: "high", ack_required: true }]],
+    ["herdr-a", [{ id: 11, from: "coord", subject: "[GO] Herdr task", importance: "high", ack_required: true }]],
+    ["disp-a", [{ id: 12, from: "coord", subject: "[GO] Headless task", importance: "high", ack_required: true }]],
+    ["rem-a", [{ id: 13, from: "coord", subject: "[GO] Remote task", importance: "high", ack_required: true }]],
+  ]);
+  const mailSrv = await startMailMockServer(inbox);
+  t.after(() => mailSrv.close());
+
+  writeGlobalMailConfig(homeDir, mailSrv.url, {
+    "/workspace/srv-a": {
+      agent: "srv-a",
+      surface: "cli-server",
+      conversationAnchorId: "11111111-2222-3333-4444-555555555555",
+    },
+    "/workspace/herdr-a": { agent: "herdr-a", surface: "cli-herdr" },
+    "/workspace/disp-a": {
+      agent: "disp-a",
+      surface: "cli-dispatch",
+      conversationAnchorId: "22222222-3333-4444-5555-666666666666",
+    },
+    "/workspace/rem-a": { agent: "rem-a", surface: "remote-mail" },
+  });
+
+  const mockState = {
+    serverStatusStdout: SAMPLE_SERVER_RUNNING,
+    herdrAgents: [
+      {
+        pane_id: "w1:p2",
+        cwd: "/workspace/herdr-a",
+        foreground_cwd: "/workspace/herdr-a",
+        agent_status: "idle",
+        agent_session: { value: "33333333-4444-5555-6666-777777777777" },
+      },
+    ],
+    herdrPanes: [],
+  };
+  return { homeDir, env: makeIsolatedEnv(homeDir), mockState, mock: createSpawnMock(mockState) };
+}
+
+test("conv-status renders surfaces with batched probes and enforces dispatch security guards", async (t) => {
+  const fx = await setupMultiSurfaceStatusFixture(t);
+
+  const statusRes = await runStatusCommand(parseConvStatusArgs(["--all-workspaces", "--json"]), fx.env, {
+    homeDir: fx.homeDir,
+    spawnImpl: fx.mock.spawnImpl,
+  });
+  assert.equal(statusRes.exitCode, 0);
+  const byAgent = new Map(statusRes.output.rows.map((r) => [r.agent, r]));
+  assert.equal(byAgent.get("srv-a").runState, "SERVER_RUNNING");
+  assert.equal(byAgent.get("herdr-a").runState, "HERDR_IDLE");
+  assert.equal(byAgent.get("herdr-a").active_conv, "33333333-4444-5555-6666-777777777777");
+  assert.equal(byAgent.get("disp-a").runState, "IDLE");
+  assert.equal(byAgent.get("rem-a").runState, "REMOTE_MAIL");
+  assert.equal(formatStatusTable(statusRes.output.rows).includes("surface"), true);
+  assert.equal(fx.mock.calls.filter((c) => c.bin === "agy" && c.args[0] === "server").length, 1);
+
+  // remote-mail blocks dispatch even with --surface override; invalid --surface & unknown --workspace fail closed
+  fx.mock.calls.length = 0;
+  const remOverride = await runDispatchCommand(
+    parseConvStatusArgs(["dispatch", "--workspace", "rem-a", "--surface", "cli-dispatch", "--message-id", "13"]),
+    fx.env,
+    { homeDir: fx.homeDir, spawnImpl: fx.mock.spawnImpl },
+  );
+  assert.equal(remOverride.exitCode, 1);
+  assert.equal(remOverride.output.reason, "remote_host_mail_only");
+  assert.equal(fx.mock.calls.length, 0);
+
+  const badSurface = await runDispatchCommand(
+    parseConvStatusArgs(["dispatch", "--workspace", "srv-a", "--surface", "remote-mal", "--message-id", "10"]),
+    fx.env,
+    { homeDir: fx.homeDir, spawnImpl: fx.mock.spawnImpl },
+  );
+  assert.equal(badSurface.exitCode, 2);
+  assert.equal(badSurface.output.reason, "unsupported_surface");
+
+  const unknownWs = await runDispatchCommand(
+    parseConvStatusArgs(["dispatch", "--workspace", "nonexistent-agent", "--message-id", "10"]),
+    fx.env,
+    { homeDir: fx.homeDir, spawnImpl: fx.mock.spawnImpl },
+  );
+  assert.equal(unknownWs.exitCode, 1);
+  assert.equal(unknownWs.output.reason, "workspace_not_found");
+});
+
+test("conv-status dispatch routes cli-server, cli-herdr, fallback, and win32 .cmd shim guards", async (t) => {
+  const fx = await setupMultiSurfaceStatusFixture(t);
+
+  const srvDisp = await runDispatchCommand(
+    parseConvStatusArgs(["dispatch", "--workspace", "srv-a", "--message-id", "10"]),
+    fx.env,
+    { homeDir: fx.homeDir, spawnImpl: fx.mock.spawnImpl },
+  );
+  assert.equal(srvDisp.exitCode, 0);
+  assert.equal(srvDisp.output.conversationId, "99999999-aaaa-bbbb-cccc-dddddddddddd");
+  assert.equal(srvDisp.output.argv.includes("--server"), false);
+  assert.equal(srvDisp.output.argv.includes("--model"), false);
+
+  fx.mockState.serverStatusStdout = "Status: inactive\n";
+  const srvInactive = await runDispatchCommand(
+    parseConvStatusArgs(["dispatch", "--workspace", "srv-a", "--message-id", "10"]),
+    fx.env,
+    { homeDir: fx.homeDir, spawnImpl: fx.mock.spawnImpl },
+  );
+  assert.equal(srvInactive.output.reason, "deferred_server_inactive");
+
+  const srvFallback = await runDispatchCommand(
+    parseConvStatusArgs(["dispatch", "--workspace", "srv-a", "--message-id", "10", "--cli-fallback-dispatch"]),
+    fx.env,
+    { homeDir: fx.homeDir, spawnImpl: fx.mock.spawnImpl },
+  );
+  assert.equal(srvFallback.exitCode, 0);
+  assert.equal(srvFallback.output.cliServerFallbackReason, "deferred_server_inactive");
+
+  const herdrStage = await runDispatchCommand(
+    parseConvStatusArgs(["dispatch", "--workspace", "herdr-a", "--message-id", "11"]),
+    fx.env,
+    { homeDir: fx.homeDir, spawnImpl: fx.mock.spawnImpl },
+  );
+  assert.equal(herdrStage.exitCode, 0);
+  assert.equal(herdrStage.output.action, "stage");
+
+  // win32 .cmd shims fail BEFORE probing cli-server or herdr
+  fx.mock.calls.length = 0;
+  const winSrv = await runDispatchCommand(
+    parseConvStatusArgs(["dispatch", "--workspace", "srv-a", "--agy-bin", "agy.cmd", "--message-id", "10"]),
+    fx.env,
+    { homeDir: fx.homeDir, platform: "win32", spawnImpl: fx.mock.spawnImpl },
+  );
+  assert.equal(winSrv.output.reason, "unsupported_cmd_shim");
+  assert.equal(fx.mock.calls.length, 0);
+
+  const winHerdr = await runDispatchCommand(
+    parseConvStatusArgs(["dispatch", "--workspace", "herdr-a", "--herdr-bin", "herdr.cmd", "--message-id", "11"]),
+    fx.env,
+    { homeDir: fx.homeDir, platform: "win32", spawnImpl: fx.mock.spawnImpl },
+  );
+  assert.equal(winHerdr.output.reason, "unsupported_cmd_shim");
+  assert.equal(fx.mock.calls.length, 0);
+});
+
+test("mail-watcher supports --mode cli-server, --mode auto, and fail-closed remote-mail with --decision-triage", async (t) => {
+  const homeDir = makeTempDir("agy-surface-watch-");
+  const repoSrv = path.join(homeDir, "srv-repo");
+  const repoRemote = path.join(homeDir, "remote-repo");
+  fs.mkdirSync(repoSrv, { recursive: true });
+  fs.mkdirSync(repoRemote, { recursive: true });
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+
+  const inbox = new Map([
+    [
+      "worker-srv",
+      [{ id: 70, from: "coord", subject: "[GO] Run CLI server task", importance: "high", ack_required: true }],
+    ],
+    [
+      "worker-rem",
+      [{ id: 71, from: "coord", subject: "[GO] Remote host task", importance: "high", ack_required: true }],
+    ],
+  ]);
+  const mailSrv = await startMailMockServer(inbox);
+  t.after(() => mailSrv.close());
+
+  writeGlobalMailConfig(homeDir, mailSrv.url, {
+    [repoSrv]: { agent: "worker-srv", surface: "cli-server", cliModel: "gemini-helium-high" },
+    [repoRemote]: { agent: "worker-rem", surface: "remote-mail" },
+  });
+
+  const mockState = { serverStatusStdout: "Status: inactive\n" };
+  const mock = createSpawnMock(mockState);
+  const env = makeIsolatedEnv(homeDir);
+
+  const deferred = await runWatcherOnce(parseWatcherArgs(["--cwd", repoSrv, "--mode", "auto"]), env, {
+    homeDir,
+    spawnImpl: mock.spawnImpl,
+  });
+  assert.equal(deferred.status, "deferred_server_inactive");
+
+  mockState.serverStatusStdout = SAMPLE_SERVER_BUSY;
+  const busy = await runWatcherOnce(parseWatcherArgs(["--cwd", repoSrv, "--mode", "cli-server"]), env, {
+    homeDir,
+    spawnImpl: mock.spawnImpl,
+  });
+  assert.equal(busy.status, "deferred_busy");
+
+  mockState.serverStatusStdout = SAMPLE_SERVER_RUNNING;
+  const dispatched = await runWatcherOnce(parseWatcherArgs(["--cwd", repoSrv, "--mode", "auto"]), env, {
+    homeDir,
+    spawnImpl: mock.spawnImpl,
+    nowMs: () => 1_700_000_000_000,
+  });
+  assert.equal(dispatched.status, "dispatched");
+  assert.equal(dispatched.output.surface, "cli-server");
+  assert.equal(dispatched.output.conversationId, "99999999-aaaa-bbbb-cccc-dddddddddddd");
+  const agyExec = mock.calls.find((c) => c.bin === "agy" && c.args.includes("--prompt"));
+  assert.equal(agyExec.shell, false);
+  assert.equal(agyExec.args.includes("--server"), false);
+  assert.equal(agyExec.args.includes("gemini-helium-high"), true);
+
+  // remote-mail with --decision-triage MUST fail closed BEFORE triage without mutating seenIds
+  let triageCalls = 0;
+  const decisionFetchImpl = async () => {
+    triageCalls += 1;
+    return new Response(JSON.stringify({ answers: { inj_71: { noul: 0.99 } } }), { status: 200 });
+  };
+  const remTriage = await runWatcherOnce(
+    parseWatcherArgs(["--cwd", repoRemote, "--mode", "dispatch", "--decision-triage"]),
+    env,
+    { homeDir, spawnImpl: mock.spawnImpl, apiKey: "mock-key", decisionFetchImpl },
+  );
+  assert.equal(remTriage.exitCode, 1);
+  assert.equal(remTriage.status, "remote_host_mail_only");
+  assert.equal(triageCalls, 0);
+
+  // seenIds untouched -> subsequent --mode notify still sees #71
+  const remNotify = await runWatcherOnce(parseWatcherArgs(["--cwd", repoRemote, "--mode", "notify"]), env, {
+    homeDir,
+    spawnImpl: mock.spawnImpl,
+  });
+  assert.equal(remNotify.exitCode, 0);
+  assert.equal(remNotify.status, "notified");
+  assert.equal(remNotify.output.messages[0].id, 71);
+});

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0
+
+- **Surface-aware routing across IDE, CLI server, Herdr, headless CLI, and remote hosts (`scripts/cli-surface.mjs`, `scripts/watcher-cli-server.mjs`, `scripts/conv-dispatch.mjs`):**
+  - Added trusted-only workspace `surface` (`ide-conversation` | `cli-server` | `cli-herdr` | `cli-dispatch` | `remote-mail`) and optional `cliModel` in `scripts/mail-config.mjs` (isolated from untrusted `.agents/agent-mail.json`; backward-compatible auto-inference maps `conversationProjectId` -> `ide-conversation`, else `cli-dispatch`).
+  - Added zero-dependency official CLI surface adapters in `scripts/cli-surface.mjs` (`shell: false`, zero undocumented socket probing): `parseAgyServerStatus` / `probeCliServer` (`agy server status`), `parseAgyConversationsList` / `probeAgyConversations` (`agy conversations list --limit 0`), batched `probeHerdrSnapshot` (`herdr agent list` + `herdr pane list`), and `extractHeadlessConversationId`.
+  - Extended `scripts/conv-status.mjs` with a `surface` column, batched per-surface probes (`SERVER_RUNNING` / `SERVER_BUSY` / `SERVER_INACTIVE` / `SERVER_UNREACHABLE`, `HERDR_WORKING` / `HERDR_IDLE`, `OPEN` / `IDLE` / `HEADLESS`, `REMOTE_MAIL`), and surface-aware `dispatch` routing (`CreateConversation`, `cli-server` pre-flight + standalone `agy -p --output-format json`, `cli-herdr` stage/submit, `cli-dispatch`, and fail-closed `remote_host_mail_only`).
+  - Added `--mode cli-server`, `--mode auto`, `--cli-fallback-dispatch`, and `--cli-model` to `scripts/mail-watcher.mjs` with `remote-mail` local-dispatch refusal and mock-spawn unit tests (`tests/surface-routing.test.mjs`).
+
 ## 1.5.0
 
 - **Native Antigravity `ConversationService` channel (`scripts/conv-client.mjs`, `scripts/watcher-conversation.mjs`, `scripts/conv-status.mjs`):**
