@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.3
+
+- **Lean inbox reads & thin-envelope guidance (`scripts/watcher-args.mjs`, `skills/agent-mail/SKILL.md`):**
+  - Updated `buildDispatchPrompt` and `buildHerdrFyiPrompt` to instruct `fetch_inbox(..., unread_only: true, limit: 5, include_bodies: true)` so woken sessions never pull older multi-kilobyte threads into context.
+  - Added thin-envelope guidance to `skills/agent-mail/SKILL.md` (short `body_md` + file/line pointers, `~/.agy-mail/` for same-host scratch payloads, `attachment_paths` across hosts).
+
 ## 1.6.2
 
 - **Two-tier Herdr FYI delivery (`--herdr-fyi-submit` in `scripts/mail-watcher.mjs`, `scripts/watcher-args.mjs`, `scripts/watcher-modes.mjs`):**

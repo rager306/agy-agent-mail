@@ -635,6 +635,7 @@ test("mail-watcher --herdr-fyi-submit delivers normal non-ACK peer replies as DO
   );
   const promptCall = calls.find((c) => c.args[2] === "agent" && c.args[3] === "prompt");
   assert.equal(promptCall.args[5].includes("[Agent Mail FYI - DO NOT REPLY]"), true);
+  assert.equal(promptCall.args[5].includes("unread_only: true, limit: 5"), true);
   assert.equal(promptCall.args[5].includes("Do NOT call send_message or reply_message"), true);
 
   // Second poll is silent because #91 is recorded in seenIds

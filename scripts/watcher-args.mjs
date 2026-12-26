@@ -352,14 +352,14 @@ export function isFyiOnlyBatch(messages) {
 
 export function buildDispatchPrompt(config, messages) {
   const target = collectDispatchMessageIds(messages);
-  return `Check agent-mail inbox (project_key: ${JSON.stringify(config.hubProject)}, agent_name: ${JSON.stringify(config.agent)}) for ${target}, acknowledge ack_required messages, and handle according to repository boundaries.`;
+  return `Check agent-mail inbox via fetch_inbox (project_key: ${JSON.stringify(config.hubProject)}, agent_name: ${JSON.stringify(config.agent)}, unread_only: true, limit: 5, include_bodies: true) for ${target}, acknowledge ack_required messages, and handle according to repository boundaries.`;
 }
 
 export function buildHerdrFyiPrompt(config, messages) {
   const target = collectDispatchMessageIds(messages);
   const senders = [...new Set(messages.map((m) => sanitizeSingleLine(m?.from || "", 40)).filter(Boolean))].slice(0, 4);
   const fromPart = senders.length > 0 ? ` from ${senders.join(", ")}` : "";
-  return `[Agent Mail FYI - DO NOT REPLY] Read ${target}${fromPart} via agent-mail fetch_inbox (project_key: ${JSON.stringify(config.hubProject)}, agent_name: ${JSON.stringify(config.agent)}, include_bodies: true, mark_read: true) and show the user a brief 1-3 line summary. Do NOT call send_message or reply_message and do NOT modify files.`;
+  return `[Agent Mail FYI - DO NOT REPLY] Read ${target}${fromPart} via agent-mail fetch_inbox (project_key: ${JSON.stringify(config.hubProject)}, agent_name: ${JSON.stringify(config.agent)}, unread_only: true, limit: 5, include_bodies: true, mark_read: true) and show the user a brief 1-3 line summary. Do NOT call send_message or reply_message and do NOT modify files.`;
 }
 
 function isValidOmpOnlyMcp(val) {
