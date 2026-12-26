@@ -18,6 +18,7 @@ const CONV_LIST_ROW_RE =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+(\S+(?:\s+[A-Z]+)?)\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(\S+)(?:\s+(.*))?$/i;
 const SAVED_TOTAL_RE = /^Saved conversations:\s*(\d+)/i;
 const WIN_CMD_SHIM_RE = /\.(?:cmd|bat)$/i;
+const SAFE_HERDR_SESSION_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 
 const HERDR_BUSY_STATUSES = new Set(["working", "blocked"]);
 const HERDR_STATUS_LABELS = {
@@ -244,34 +245,105 @@ function readPaneId(item) {
   return String(item.pane_id || item.paneId || item.id || "").trim();
 }
 
-function mergeHerdrItems(rawPanes, rawAgents) {
+function isNamedHerdrSession(clean) {
+  if (!clean || clean === "default") return false;
+  return SAFE_HERDR_SESSION_RE.test(clean);
+}
+
+export function buildHerdrSessionArgs(sessionName, subargs) {
+  const clean = String(sessionName || "").trim();
+  return isNamedHerdrSession(clean) ? ["--session", clean, ...subargs] : [...subargs];
+}
+
+function parseHerdrSessionRow(line) {
+  const parts = line.trim().split(/\s+/);
+  if (parts.length < 2) return null;
+  const name = parts[0];
+  const status = parts[1].toLowerCase();
+  if (name.toLowerCase() === "name" && status === "status") return null;
+  if (!SAFE_HERDR_SESSION_RE.test(name)) return null;
+  return { name, status };
+}
+
+export function parseHerdrSessionList(stdout) {
+  const running = [];
+  const seen = new Set();
+  for (const line of String(stdout || "").split(/\r?\n/)) {
+    const row = parseHerdrSessionRow(line);
+    if (row?.status !== "running") continue;
+    if (seen.has(row.name)) continue;
+    seen.add(row.name);
+    running.push(row.name);
+  }
+  return running;
+}
+
+function mergeHerdrItems(rawPanes, rawAgents, sessionTag = "") {
   const byId = new Map();
   for (const item of [...rawPanes, ...rawAgents]) {
     const pid = readPaneId(item);
     if (!pid) continue;
-    byId.set(pid, { ...(byId.get(pid) || {}), ...item, pane_id: pid });
+    const prev = byId.get(pid) || {};
+    const merged = { ...prev, ...item, pane_id: pid };
+    if (sessionTag) merged.herdr_session = sessionTag;
+    byId.set(pid, merged);
   }
   return [...byId.values()];
 }
 
-function runHerdrSublist(spawnImpl, herdrBin, subcmd, cwd) {
-  const res = execSyncSafe(spawnImpl, { bin: herdrBin, args: [subcmd, "list"], cwd, timeout: 5_000 });
+function runHerdrSublist({ spawnImpl, herdrBin, sessionName, subcmd, cwd }) {
+  const args = buildHerdrSessionArgs(sessionName, [subcmd, "list"]);
+  const res = execSyncSafe(spawnImpl, { bin: herdrBin, args, cwd, timeout: 5_000 });
   const ok = !isSpawnFailure(res);
   return { ok, parsed: ok ? parseJsonSafe(res.stdout) : null };
+}
+
+function probeSingleHerdrSession(spawnImpl, herdrBin, sessionName, cwd) {
+  const agents = runHerdrSublist({ spawnImpl, herdrBin, sessionName, subcmd: "agent", cwd });
+  const panes = runHerdrSublist({ spawnImpl, herdrBin, sessionName, subcmd: "pane", cwd });
+  if (!agents.ok && !panes.ok) return { ok: false, panes: [] };
+  const sessionTag = sessionName && sessionName !== "default" ? sessionName : "";
+  const merged = mergeHerdrItems(
+    extractResultArray(panes.parsed, "panes"),
+    extractResultArray(agents.parsed, "agents"),
+    sessionTag,
+  );
+  return { ok: true, panes: merged };
+}
+
+function discoverRunningHerdrSessions(spawnImpl, herdrBin, cwd) {
+  const res = execSyncSafe(spawnImpl, { bin: herdrBin, args: ["session", "list"], cwd, timeout: 5_000 });
+  if (isSpawnFailure(res)) return [];
+  return parseHerdrSessionList(res.stdout);
+}
+
+function probeMultiHerdrSessions(spawnImpl, herdrBin, sessions, cwd) {
+  const allPanes = [];
+  let anyOk = false;
+  for (const name of sessions) {
+    const single = probeSingleHerdrSession(spawnImpl, herdrBin, name, cwd);
+    if (!single.ok) continue;
+    anyOk = true;
+    allPanes.push(...single.panes);
+  }
+  return anyOk ? { ok: true, panes: allPanes, sessions } : { ok: false, error: "herdr_unavailable", panes: [] };
 }
 
 export function probeHerdrSnapshot(opts = {}) {
   const spawnImpl = opts.spawnImpl ?? spawnSync;
   const herdrBin = opts.herdrBin || "herdr";
   const cwd = opts.cwd || process.cwd();
-  const agents = runHerdrSublist(spawnImpl, herdrBin, "agent", cwd);
-  const panes = runHerdrSublist(spawnImpl, herdrBin, "pane", cwd);
-  if (!agents.ok && !panes.ok) return { ok: false, error: "herdr_unavailable", panes: [] };
-  const merged = mergeHerdrItems(
-    extractResultArray(panes.parsed, "panes"),
-    extractResultArray(agents.parsed, "agents"),
-  );
-  return { ok: true, panes: merged };
+  const explicitSession = String(opts.herdrSession || "").trim();
+  if (explicitSession) {
+    const single = probeSingleHerdrSession(spawnImpl, herdrBin, explicitSession, cwd);
+    return single.ok
+      ? { ok: true, panes: single.panes, sessions: [explicitSession] }
+      : { ok: false, error: "herdr_unavailable", panes: [] };
+  }
+  const running = discoverRunningHerdrSessions(spawnImpl, herdrBin, cwd);
+  if (running.length > 0) return probeMultiHerdrSessions(spawnImpl, herdrBin, running, cwd);
+  const fallback = probeSingleHerdrSession(spawnImpl, herdrBin, "", cwd);
+  return fallback.ok ? { ok: true, panes: fallback.panes } : { ok: false, error: "herdr_unavailable", panes: [] };
 }
 
 function isRootDir(normPath) {
@@ -321,6 +393,7 @@ function buildMatchedHerdrRecord(pane) {
     available: true,
     pane,
     paneId: pane.pane_id,
+    herdrSession: String(pane.herdr_session || "").trim(),
     agentStatus,
     busy: HERDR_BUSY_STATUSES.has(agentStatus),
     conversationId: String(pane.agent_session?.value || "").trim(),
@@ -328,10 +401,18 @@ function buildMatchedHerdrRecord(pane) {
   };
 }
 
-export function matchHerdrWorkspacePane(snapshot, workspaceDir, platform = process.platform) {
+function selectSessionScopedPanes(panes, preferredSession) {
+  const clean = String(preferredSession || "").trim();
+  if (!clean) return panes;
+  const scoped = panes.filter((p) => String(p.herdr_session || "").trim() === clean);
+  return scoped.length > 0 ? scoped : panes;
+}
+
+export function matchHerdrWorkspacePane(snapshot, workspaceDir, platform = process.platform, preferredSession = "") {
   if (!snapshot?.ok) return { available: false, status: "HERDR_UNAVAILABLE", pane: null };
   const targets = buildTargetDirs(workspaceDir, platform);
-  const matched = targets.length > 0 ? findMatchingHerdrPanes(snapshot.panes, targets, platform) : [];
+  const pool = selectSessionScopedPanes(snapshot.panes, preferredSession);
+  const matched = targets.length > 0 ? findMatchingHerdrPanes(pool, targets, platform) : [];
   if (matched.length === 0) return { available: true, status: "HERDR_NONE", pane: null };
   const sorted = [...matched].sort((a, b) => scoreHerdrPanePriority(b) - scoreHerdrPanePriority(a));
   return buildMatchedHerdrRecord(sorted[0]);

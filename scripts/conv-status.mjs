@@ -65,6 +65,7 @@ function createDefaultStatusOpts() {
     harness: "agy",
     ompBin: "omp",
     herdrBin: "herdr",
+    herdrSession: "",
     herdrPane: "",
     herdrSubmit: false,
     cliFallbackDispatch: false,
@@ -185,6 +186,10 @@ const VALUE_SETTERS = {
   },
   "--herdr-bin": (o, v) => {
     o.herdrBin = String(v).trim();
+  },
+  "--herdr-session": (o, v) => {
+    const val = String(v).trim();
+    if (SAFE_CONV_MODEL_RE.test(val)) o.herdrSession = val;
   },
   "--herdr-pane": (o, v) => {
     o.herdrPane = String(v).trim();
@@ -471,7 +476,7 @@ function buildCliServerCells(config, probes) {
 
 function buildHerdrSurfaceCells(ws, probes, platform) {
   const dir = ws.config.workspaceDir || ws.workspaceKey;
-  const hit = matchHerdrWorkspacePane(probes.herdr, dir, platform);
+  const hit = matchHerdrWorkspacePane(probes.herdr, dir, platform, ws.config.herdrSession || "");
   return {
     active_conv: hit.conversationId || hit.paneId || "-",
     runState: hit.status,
@@ -569,7 +574,12 @@ function runNonIdeSurfaceProbes(req, opts, deps, probeCwd) {
     cliServer: req.needsCliServer ? probeCliServer(agySpec) : null,
     cliConvs: req.needsCliConvs ? probeAgyConversations(agySpec) : null,
     herdr: req.needsHerdr
-      ? probeHerdrSnapshot({ herdrBin: opts.herdrBin, cwd: probeCwd, spawnImpl: deps.spawnImpl })
+      ? probeHerdrSnapshot({
+          herdrBin: opts.herdrBin,
+          herdrSession: opts.herdrSession || "",
+          cwd: probeCwd,
+          spawnImpl: deps.spawnImpl,
+        })
       : null,
   };
 }
@@ -658,6 +668,7 @@ export function printConvStatusHelp() {
       "  --harness <agy|omp>       Headless harness for cli-dispatch (default: agy)",
       "  --omp-bin <bin>           oh-my-pi CLI binary (default: omp)",
       "  --herdr-bin <bin>         Herdr CLI binary (default: herdr)",
+      "  --herdr-session <name>    Explicit Herdr named session (passed as --session <name>)",
       "  --herdr-pane <paneId>     Explicit Herdr pane ID for cli-herdr dispatch",
       "  --herdr-stage             Stage prompt in Herdr pane without submitting (default)",
       "  --herdr-submit            Submit prompt via herdr agent prompt",

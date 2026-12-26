@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.1
+
+- **Multi-session named Herdr discovery (`scripts/cli-surface.mjs`, `scripts/watcher-modes.mjs`, `scripts/conv-dispatch.mjs`, `scripts/mail-config.mjs`):**
+  - Added `parseHerdrSessionList` and `buildHerdrSessionArgs` so `probeHerdrSnapshot`, `findHerdrTargetPane`, `mail-watcher.mjs`, and `conv-status.mjs` automatically discover all running named Herdr sessions via `herdr session list` (falling back to the default session when unavailable), prevent `w1:p1` collisions across distinct sessions, and pass `--session <name>` cleanly to `agent list`, `pane list`, `notification show`, `pane send-text`, and `agent prompt` even from external `systemd` timers where `HERDR_SESSION` is unset.
+  - Added trusted-only `herdrSession` workspace config (`AGY_AGENT_MAIL_HERDR_SESSION` / `--herdr-session <name>`, isolated from untrusted `.agents/agent-mail.json`).
+
 ## 1.6.0
 
 - **Surface-aware routing across IDE, CLI server, Herdr, headless CLI, and remote hosts (`scripts/cli-surface.mjs`, `scripts/watcher-cli-server.mjs`, `scripts/conv-dispatch.mjs`):**

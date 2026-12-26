@@ -6,7 +6,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { extractHeadlessConversationId, isUnsupportedWinCmdShim } from "./cli-surface.mjs";
+import {
+  buildHerdrSessionArgs,
+  extractHeadlessConversationId,
+  isUnsupportedWinCmdShim,
+  probeHerdrSnapshot,
+} from "./cli-surface.mjs";
 import { evaluateWatcherTriage, resolveWatcherDecisionEnabled } from "./mail-decision.mjs";
 import {
   normalizeWorkspacePath,
@@ -42,30 +47,6 @@ function isRootDirectory(normPath) {
   return normPath === "/" || /^[a-z]:$/i.test(normPath);
 }
 
-function parseJsonSafe(raw) {
-  try {
-    return JSON.parse(String(raw || "").trim());
-  } catch {
-    return null;
-  }
-}
-
-function extractResultArray(parsed, key) {
-  if (Array.isArray(parsed?.result?.[key])) return parsed.result[key];
-  return Array.isArray(parsed?.[key]) ? parsed[key] : [];
-}
-
-function mergePanesById(rawPanes, rawAgents) {
-  const byPaneId = new Map();
-  for (const item of [...rawPanes, ...rawAgents]) {
-    if (!item || typeof item !== "object") continue;
-    const pid = String(item.pane_id || item.paneId || item.id || "").trim();
-    if (!pid) continue;
-    byPaneId.set(pid, { ...(byPaneId.get(pid) || {}), ...item, pane_id: pid });
-  }
-  return [...byPaneId.values()];
-}
-
 function isNestedWorkspaceDir(paneDir, targetDir) {
   if (isRootDirectory(paneDir) || isRootDirectory(targetDir)) return false;
   return paneDir.startsWith(`${targetDir}/`) || targetDir.startsWith(`${paneDir}/`);
@@ -91,11 +72,12 @@ function matchPanesByWorkspace(allPanes, cwd, platform) {
   return exact.length > 0 ? exact : nested;
 }
 
-function selectIdleOrReportReason(matched) {
+function selectIdleOrReportReason(matched, fallbackSession = "") {
   const idle = matched.filter((p) => HERDR_IDLE_STATUSES.has(String(p.agent_status || "").toLowerCase()));
   if (idle.length > 0) {
     idle.sort((a, b) => Number(Boolean(b.focused)) - Number(Boolean(a.focused)));
-    return { ok: true, pane: idle[0] };
+    const pane = idle[0];
+    return { ok: true, pane, herdrSession: String(pane.herdr_session || fallbackSession || "").trim() };
   }
   const busy = matched.some((p) => HERDR_BUSY_STATUSES.has(String(p.agent_status || "").toLowerCase()));
   return {
@@ -105,35 +87,23 @@ function selectIdleOrReportReason(matched) {
   };
 }
 
-function runHerdrList(spawnImpl, herdrBin, subcmd, cwd) {
-  const res = execSyncSafe(spawnImpl, { bin: herdrBin, args: [subcmd, "list"], cwd, timeout: 5_000 });
-  const ok = !res?.error && res?.status === 0;
-  return { ok, parsed: ok ? parseJsonSafe(res.stdout) : null };
-}
-
-export function findHerdrTargetPane({ herdrBin, herdrPane, cwd, platform, spawnImpl }) {
-  const agents = runHerdrList(spawnImpl, herdrBin, "agent", cwd);
-  const panes = runHerdrList(spawnImpl, herdrBin, "pane", cwd);
-  if (!agents.ok && !panes.ok) return { ok: false, reason: "herdr_unavailable" };
-
-  const allPanes = mergePanesById(
-    extractResultArray(panes.parsed, "panes"),
-    extractResultArray(agents.parsed, "agents"),
-  );
-  if (allPanes.length === 0) return { ok: false, reason: "no_matching_pane" };
+export function findHerdrTargetPane({ herdrBin, herdrSession, herdrPane, cwd, platform, spawnImpl }) {
+  const snapshot = probeHerdrSnapshot({ herdrBin, herdrSession, cwd, spawnImpl });
+  if (!snapshot.ok) return { ok: false, reason: "herdr_unavailable" };
+  if (snapshot.panes.length === 0) return { ok: false, reason: "no_matching_pane" };
 
   const matched = herdrPane
-    ? allPanes.filter((p) => p.pane_id === herdrPane)
-    : matchPanesByWorkspace(allPanes, cwd, platform);
+    ? snapshot.panes.filter((p) => p.pane_id === herdrPane)
+    : matchPanesByWorkspace(snapshot.panes, cwd, platform);
   if (matched.length === 0) return { ok: false, reason: "no_matching_pane" };
-  return selectIdleOrReportReason(matched);
+  return selectIdleOrReportReason(matched, herdrSession);
 }
 
-function sendHerdrToastSafe({ herdrBin, cwd, title, body, spawnImpl }) {
+function sendHerdrToastSafe({ herdrBin, herdrSession, cwd, title, body, spawnImpl }) {
   try {
     const res = execSyncSafe(spawnImpl, {
       bin: herdrBin,
-      args: ["notification", "show", title, "--body", body],
+      args: buildHerdrSessionArgs(herdrSession, ["notification", "show", title, "--body", body]),
       cwd,
       timeout: 3_000,
     });
@@ -467,72 +437,72 @@ async function handleMissingHerdrPane(ctx, reason) {
   return fallback;
 }
 
-function buildHerdrCommand(opts, paneId, promptText) {
+function buildHerdrCommand(opts, paneId, promptText, herdrSession = "") {
   const action = opts.herdrSubmit ? "submit" : "stage";
-  const argv = opts.herdrSubmit ? ["agent", "prompt", paneId, promptText] : ["pane", "send-text", paneId, promptText];
-  return { action, argv };
+  const subargs = opts.herdrSubmit
+    ? ["agent", "prompt", paneId, promptText]
+    : ["pane", "send-text", paneId, promptText];
+  return { action, argv: buildHerdrSessionArgs(herdrSession, subargs) };
 }
 
 function buildHerdrFailureResult(info) {
-  const { action, paneId, toast, run, summaries } = info;
-  return {
-    silent: false,
-    status: "herdr_failed",
-    output: {
-      event: "agent_mail_herdr_failed",
-      action,
-      paneId,
-      toastSent: toast.sent,
-      exitStatus: run?.status ?? null,
-      error: extractRedactedRunTail(run, 240) || null,
-      messages: summaries,
-    },
-    exitCode: 1,
+  const { action, paneId, herdrSession, toast, run, summaries } = info;
+  const output = {
+    event: "agent_mail_herdr_failed",
+    action,
+    paneId,
+    toastSent: toast.sent,
+    exitStatus: run?.status ?? null,
+    error: extractRedactedRunTail(run, 240) || null,
+    messages: summaries,
   };
+  if (herdrSession) output.herdrSession = herdrSession;
+  return { silent: false, status: "herdr_failed", output, exitCode: 1 };
 }
 
-function buildHerdrDryRunResult(ctx, paneId, cmd) {
-  return {
-    silent: false,
-    status: "dry_run_herdr",
-    output: {
-      event: "agent_mail_herdr_dry_run",
-      action: cmd.action,
-      paneId,
-      bin: ctx.opts.herdrBin,
-      argv: cmd.argv,
-      ...ctx.triageExtras,
-      messages: ctx.summaries,
-    },
-    exitCode: 0,
+function buildHerdrDryRunResult(ctx, paneId, cmd, herdrSession = "") {
+  const output = {
+    event: "agent_mail_herdr_dry_run",
+    action: cmd.action,
+    paneId,
+    bin: ctx.opts.herdrBin,
+    argv: cmd.argv,
+    ...ctx.triageExtras,
+    messages: ctx.summaries,
   };
+  if (herdrSession) output.herdrSession = herdrSession;
+  return { silent: false, status: "dry_run_herdr", output, exitCode: 0 };
 }
 
-function persistAndBuildHerdrSuccess(ctx, paneId, action, toast) {
+function persistAndBuildHerdrSuccess({ ctx, paneId, action, toast, herdrSession = "" }) {
   const isSubmit = ctx.opts.herdrSubmit;
   const nextHistory = isSubmit ? [...ctx.prevDispatches, ctx.now] : ctx.prevDispatches;
   const patch = { seenIds: ctx.nextSeen, dispatchHistory: nextHistory, lastPollTs: ctx.now };
   if (isSubmit) patch.lastDispatchTs = ctx.now;
   saveWatcherState(ctx.statePath, ctx.prev, patch);
-  return {
-    silent: false,
-    status: isSubmit ? "herdr_submitted" : "herdr_staged",
-    output: {
-      event: isSubmit ? "agent_mail_herdr_submitted" : "agent_mail_herdr_staged",
-      action,
-      paneId,
-      toastSent: toast.sent,
-      ...ctx.triageExtras,
-      messages: ctx.summaries,
-    },
-    exitCode: 0,
+  const output = {
+    event: isSubmit ? "agent_mail_herdr_submitted" : "agent_mail_herdr_staged",
+    action,
+    paneId,
+    toastSent: toast.sent,
+    ...ctx.triageExtras,
+    messages: ctx.summaries,
   };
+  if (herdrSession) output.herdrSession = herdrSession;
+  return { silent: false, status: isSubmit ? "herdr_submitted" : "herdr_staged", output, exitCode: 0 };
 }
 
-function sendHerdrSummaryToast(ctx) {
+function sendHerdrSummaryToast(ctx, herdrSession = "") {
   const { opts, config, cwd, summaries, spawnImpl } = ctx;
   const body = `${summaries.length} new: ${summaries.map((m) => `#${m.id} (${m.from})`).join(", ")}`;
-  return sendHerdrToastSafe({ herdrBin: opts.herdrBin, cwd, title: `Agent Mail (${config.agent})`, body, spawnImpl });
+  return sendHerdrToastSafe({
+    herdrBin: opts.herdrBin,
+    herdrSession,
+    cwd,
+    title: `Agent Mail (${config.agent})`,
+    body,
+    spawnImpl,
+  });
 }
 
 function buildHerdrCmdShimError(herdrBin, summaries) {
@@ -560,24 +530,47 @@ function checkHerdrPreconditions(ctx) {
   return null;
 }
 
+function resolvePreferredSession(primary, fallback) {
+  return primary || fallback || "";
+}
+
+function executeHerdrDelivery(ctx, paneId, herdrSession, cmd) {
+  const toast = sendHerdrSummaryToast(ctx, herdrSession);
+  const run = execSyncSafe(ctx.spawnImpl, { bin: ctx.opts.herdrBin, args: cmd.argv, cwd: ctx.cwd, timeout: 15_000 });
+  if (run?.error || run?.status !== 0) {
+    return buildHerdrFailureResult({
+      action: cmd.action,
+      paneId,
+      herdrSession,
+      toast,
+      run,
+      summaries: ctx.summaries,
+    });
+  }
+  return persistAndBuildHerdrSuccess({ ctx, paneId, action: cmd.action, toast, herdrSession });
+}
+
 export async function runHerdrMode(ctx) {
   const early = checkHerdrPreconditions(ctx);
   if (early) return early;
 
-  const { opts, config, cwd, platform, spawnImpl, batch, summaries } = ctx;
-  const target = findHerdrTargetPane({ herdrBin: opts.herdrBin, herdrPane: opts.herdrPane, cwd, platform, spawnImpl });
+  const { opts, config, cwd, platform, spawnImpl, batch } = ctx;
+  const requestedSession = resolvePreferredSession(opts.herdrSession, config.herdrSession);
+  const target = findHerdrTargetPane({
+    herdrBin: opts.herdrBin,
+    herdrSession: requestedSession,
+    herdrPane: opts.herdrPane,
+    cwd,
+    platform,
+    spawnImpl,
+  });
   if (!target.ok) return handleMissingHerdrPane(ctx, target.reason);
 
   const paneId = target.pane.pane_id;
-  const cmd = buildHerdrCommand(opts, paneId, buildDispatchPrompt(config, batch));
-  if (opts.dryRun) return buildHerdrDryRunResult(ctx, paneId, cmd);
-
-  const toast = sendHerdrSummaryToast(ctx);
-  const run = execSyncSafe(spawnImpl, { bin: opts.herdrBin, args: cmd.argv, cwd, timeout: 15_000 });
-  if (run?.error || run?.status !== 0) {
-    return buildHerdrFailureResult({ action: cmd.action, paneId, toast, run, summaries });
-  }
-  return persistAndBuildHerdrSuccess(ctx, paneId, cmd.action, toast);
+  const herdrSession = resolvePreferredSession(target.herdrSession, requestedSession);
+  const cmd = buildHerdrCommand(opts, paneId, buildDispatchPrompt(config, batch), herdrSession);
+  if (opts.dryRun) return buildHerdrDryRunResult(ctx, paneId, cmd, herdrSession);
+  return executeHerdrDelivery(ctx, paneId, herdrSession, cmd);
 }
 
 function resolveDispatchWorktree(ctx) {

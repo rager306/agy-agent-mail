@@ -49,6 +49,7 @@ function createDefaultWatcherOpts() {
     ompMaxTime: "",
     ompAutoApprove: false,
     herdrBin: "herdr",
+    herdrSession: "",
     herdrPane: "",
     herdrSubmit: false,
     herdrFallbackNotify: false,
@@ -201,6 +202,10 @@ const VALUE_FLAG_SETTERS = {
   },
   "--herdr-bin": (o, v) => {
     o.herdrBin = v;
+  },
+  "--herdr-session": (o, v) => {
+    const val = String(v).trim();
+    if (SAFE_CONV_MODEL_RE.test(val)) o.herdrSession = val;
   },
   "--herdr-pane": (o, v) => {
     o.herdrPane = v.trim();
@@ -376,6 +381,7 @@ export function printWatcherHelp() {
       "  --mode <notify|herdr|dispatch|conversation|cli-server|auto> Watcher mode (default: notify)",
       "  --harness <agy|omp>            Dispatch CLI harness (default: agy)",
       "  --herdr-bin <bin>              Herdr CLI binary (default: herdr)",
+      "  --herdr-session <name>         Explicit Herdr named session (passed as --session <name>)",
       "  --herdr-pane <paneId>          Explicit Herdr pane ID (e.g. w1:p1)",
       "  --herdr-stage                  In herdr mode, stage prompt without submitting (default)",
       "  --herdr-submit                 In herdr mode, submit via herdr agent prompt",

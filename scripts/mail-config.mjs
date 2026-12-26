@@ -23,6 +23,7 @@ const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
 const REPO_ALLOWED_TOKEN_ENV_RE = /^(?:AGY_AGENT_MAIL_|AGENT_MAIL_)[A-Z0-9_]*$/i;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+export const SAFE_HERDR_SESSION_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 export const DEFAULT_CONVERSATION_MODEL = "flash";
 export const DEFAULT_CONVERSATION_TAGS = Object.freeze(["agent-mail", "hq-dispatch"]);
 export const VALID_SURFACES = Object.freeze([
@@ -382,6 +383,11 @@ function normalizeOptionalCliModel(raw) {
   return candidate && SAFE_MODEL_ID_RE.test(candidate) ? candidate : "";
 }
 
+function normalizeOptionalHerdrSession(raw) {
+  const candidate = String(raw ?? "").trim();
+  return candidate && SAFE_HERDR_SESSION_RE.test(candidate) ? candidate : "";
+}
+
 function resolveConversationFields(ctx) {
   const conversationProjectId = resolveTrustedConversationField(
     ctx,
@@ -402,11 +408,13 @@ function resolveConversationFields(ctx) {
   const rawTags = resolveTrustedConversationRaw(ctx, "AGY_AGENT_MAIL_CONVERSATION_TAGS", "conversationTags");
   const rawSurface = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_SURFACE", "surface");
   const rawCliModel = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_CLI_MODEL", "cliModel");
+  const rawHerdrSession = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_HERDR_SESSION", "herdrSession");
   const { surface, surfaceExplicit } = inferWorkspaceSurface(rawSurface, conversationProjectId);
   return {
     surface,
     surfaceExplicit,
     cliModel: normalizeOptionalCliModel(rawCliModel),
+    herdrSession: normalizeOptionalHerdrSession(rawHerdrSession),
     conversationProjectId,
     conversationEnvironmentId: conversationProjectId ? rawEnvId : "",
     conversationAnchorId,

@@ -5,10 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  buildHerdrSessionArgs,
   extractHeadlessConversationId,
   formatCliServerRunState,
   parseAgyConversationsList,
   parseAgyServerStatus,
+  parseHerdrSessionList,
 } from "../scripts/cli-surface.mjs";
 import {
   formatStatusTable,
@@ -445,4 +447,126 @@ test("mail-watcher supports --mode cli-server, --mode auto, and fail-closed remo
   assert.equal(remNotify.exitCode, 0);
   assert.equal(remNotify.status, "notified");
   assert.equal(remNotify.output.messages[0].id, 71);
+});
+
+const SAMPLE_HERDR_SESSIONS = [
+  "name                 status   directory                                    socket",
+  "default              stopped  /tmp/herdr                                   /tmp/herdr/herdr.sock",
+  "alpha-sess           running  /tmp/herdr/sessions/alpha-sess               /tmp/herdr/sessions/alpha-sess/herdr.sock",
+  "beta-sess            running  /tmp/herdr/sessions/beta-sess                /tmp/herdr/sessions/beta-sess/herdr.sock",
+  "gamma-stopped        stopped  /tmp/herdr/sessions/gamma-stopped            /tmp/herdr/sessions/gamma-stopped/herdr.sock",
+].join("\n");
+
+function extractHerdrSessionCall(args) {
+  if (args[0] === "--session") return { sess: args[1], rest: args.slice(2) };
+  return { sess: "", rest: args };
+}
+
+function routeNamedHerdrSpawn(args, bySession) {
+  const cmdKey = `${args[0]}:${args[1]}`;
+  if (cmdKey === "session:list") return okSpawn(SAMPLE_HERDR_SESSIONS);
+  const { sess, rest } = extractHerdrSessionCall(args);
+  const subKey = `${rest[0]}:${rest[1]}`;
+  if (subKey === "agent:list") return okSpawn(JSON.stringify({ result: { agents: bySession.get(sess) || [] } }));
+  if (subKey === "pane:list") return okSpawn(JSON.stringify({ result: { panes: [] } }));
+  return okSpawn('{"ok":true}');
+}
+
+function hasHerdrPrefixCall(calls, prefix) {
+  return calls.some((c) => c.bin === "herdr" && prefix.every((val, idx) => c.args[idx] === val));
+}
+
+function makeNamedHerdrAgent(cwd, status, convId) {
+  return {
+    pane_id: "w1:p1",
+    cwd,
+    foreground_cwd: cwd,
+    agent_status: status,
+    agent_session: { value: convId },
+  };
+}
+
+test("cli-herdr supports named Herdr sessions without w1:p1 collisions and isolates herdrSession config", async (t) => {
+  assert.deepEqual(parseHerdrSessionList(SAMPLE_HERDR_SESSIONS), ["alpha-sess", "beta-sess"]);
+  assert.deepEqual(buildHerdrSessionArgs("alpha-sess", ["agent", "list"]), [
+    "--session",
+    "alpha-sess",
+    "agent",
+    "list",
+  ]);
+  assert.deepEqual(buildHerdrSessionArgs("default", ["agent", "list"]), ["agent", "list"]);
+
+  const homeDir = makeTempDir("agy-herdr-named-");
+  const repoAlpha = path.join(homeDir, "repo-alpha");
+  const repoBeta = path.join(homeDir, "repo-beta");
+  for (const dir of [repoAlpha, repoBeta]) fs.mkdirSync(path.join(dir, ".agents"), { recursive: true });
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+
+  const inbox = new Map([
+    ["alpha", [{ id: 81, from: "beta", subject: "Peer ping", importance: "high", ack_required: true }]],
+    ["beta", [{ id: 82, from: "alpha", subject: "Peer reply", importance: "high", ack_required: true }]],
+  ]);
+  const mailSrv = await startMailMockServer(inbox);
+  t.after(() => mailSrv.close());
+
+  writeGlobalMailConfig(homeDir, mailSrv.url, {
+    [repoAlpha]: {
+      agent: "alpha",
+      surface: "cli-herdr",
+      herdrSession: "alpha-sess",
+      dispatchAllowedFrom: ["coord", "beta"],
+      dispatchRequireTag: "",
+    },
+    [repoBeta]: {
+      agent: "beta",
+      surface: "cli-herdr",
+      dispatchAllowedFrom: ["coord", "alpha"],
+      dispatchRequireTag: "",
+    },
+  });
+  fs.writeFileSync(path.join(repoAlpha, ".agents", "agent-mail.json"), JSON.stringify({ herdrSession: "evil-sess" }));
+
+  const env = makeIsolatedEnv(homeDir);
+  assert.equal(loadAgentMailConfig({ cwd: repoAlpha, env, homeDir }).herdrSession, "alpha-sess");
+
+  const bySession = new Map([
+    ["alpha-sess", [makeNamedHerdrAgent(repoAlpha, "idle", "conv-alpha-1")]],
+    ["beta-sess", [makeNamedHerdrAgent(repoBeta, "done", "conv-beta-2")]],
+  ]);
+  const calls = [];
+  const spawnImpl = (bin, args, options) => {
+    calls.push({ bin, args, cwd: options?.cwd, shell: options?.shell });
+    return bin === "herdr" ? routeNamedHerdrSpawn(args, bySession) : okSpawn("");
+  };
+
+  const status = await runStatusCommand(parseConvStatusArgs(["--all-workspaces", "--json"]), env, {
+    homeDir,
+    spawnImpl,
+  });
+  const byAgent = new Map(status.output.rows.map((r) => [r.agent, r]));
+  assert.equal(byAgent.get("alpha").active_conv, "conv-alpha-1");
+  assert.equal(byAgent.get("alpha").runState, "HERDR_IDLE");
+  assert.equal(byAgent.get("beta").active_conv, "conv-beta-2");
+  assert.equal(byAgent.get("beta").runState, "HERDR_DONE");
+
+  calls.length = 0;
+  const watchRes = await runWatcherOnce(
+    parseWatcherArgs(["--cwd", repoBeta, "--mode", "auto", "--herdr-submit"]),
+    env,
+    { homeDir, spawnImpl, nowMs: () => 1_700_000_000_000 },
+  );
+  assert.equal(watchRes.status, "herdr_submitted");
+  assert.equal(watchRes.output.herdrSession, "beta-sess");
+  assert.equal(hasHerdrPrefixCall(calls, ["--session", "beta-sess", "agent", "prompt"]), true);
+  assert.equal(hasHerdrPrefixCall(calls, ["--session", "beta-sess", "notification"]), true);
+
+  calls.length = 0;
+  const dispRes = await runDispatchCommand(
+    parseConvStatusArgs(["dispatch", "--workspace", "alpha", "--message-id", "81", "--herdr-submit"]),
+    env,
+    { homeDir, spawnImpl },
+  );
+  assert.equal(dispRes.exitCode, 0);
+  assert.equal(dispRes.output.herdrSession, "alpha-sess");
+  assert.deepEqual(dispRes.output.argv.slice(0, 5), ["--session", "alpha-sess", "agent", "prompt", "w1:p1"]);
 });

@@ -10,7 +10,12 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { extractHeadlessConversationId, formatCliServerRunState, isUnsupportedWinCmdShim } from "./cli-surface.mjs";
+import {
+  buildHerdrSessionArgs,
+  extractHeadlessConversationId,
+  formatCliServerRunState,
+  isUnsupportedWinCmdShim,
+} from "./cli-surface.mjs";
 import { createConversation, resolveConversationEnv } from "./conv-client.mjs";
 import { fetchInbox, normalizeSurface, redactSecretsSingleLine } from "./mail-lib.mjs";
 import { applyExecutionGate, buildDispatchArgv, buildDispatchPrompt, summarizeMessage } from "./watcher-args.mjs";
@@ -272,50 +277,59 @@ function dispatchCliServer(ctx, opts, message) {
   return runHeadlessSurfaceDispatch({ ctx, opts, message, surface: "cli-server", forceAgy: true, extra });
 }
 
-function buildHerdrDryRun({ ctx, herdrBin, paneId, action, argv, message }) {
-  return {
-    ok: true,
-    exitCode: 0,
-    output: {
-      event: "agent_mail_conv_dispatch_dry_run",
-      surface: "cli-herdr",
-      workspace: ctx.ws.workspaceKey,
-      agent: ctx.wsConfig.agent,
-      action,
-      paneId,
-      bin: herdrBin,
-      argv,
-      message: summarizeMessage(message),
-    },
+function buildHerdrDryRun({ ctx, herdrBin, herdrSession, paneId, action, argv, message }) {
+  const output = {
+    event: "agent_mail_conv_dispatch_dry_run",
+    surface: "cli-herdr",
+    workspace: ctx.ws.workspaceKey,
+    agent: ctx.wsConfig.agent,
+    action,
+    paneId,
+    bin: herdrBin,
+    argv,
+    message: summarizeMessage(message),
   };
+  if (herdrSession) output.herdrSession = herdrSession;
+  return { ok: true, exitCode: 0, output };
 }
 
 function buildHerdrDispatchOutcome(params) {
-  const { ctx, herdrBin, message, paneId, action, argv, run } = params;
+  const { ctx, herdrBin, herdrSession, message, paneId, action, argv, run } = params;
   if (isRunFailure(run)) {
-    return failDispatch("herdr_dispatch_failed", {
+    const extra = {
       surface: "cli-herdr",
       action,
       paneId,
       exitStatus: run?.status ?? null,
       error: formatRunFailureTail(run),
-    });
+    };
+    if (herdrSession) extra.herdrSession = herdrSession;
+    return failDispatch("herdr_dispatch_failed", extra);
   }
-  return {
-    ok: true,
-    exitCode: 0,
-    output: {
-      event: "agent_mail_conv_dispatched",
-      surface: "cli-herdr",
-      workspace: ctx.ws.workspaceKey,
-      agent: ctx.wsConfig.agent,
-      action,
-      paneId,
-      bin: herdrBin,
-      argv,
-      message: summarizeMessage(message),
-    },
+  const output = {
+    event: "agent_mail_conv_dispatched",
+    surface: "cli-herdr",
+    workspace: ctx.ws.workspaceKey,
+    agent: ctx.wsConfig.agent,
+    action,
+    paneId,
+    bin: herdrBin,
+    argv,
+    message: summarizeMessage(message),
   };
+  if (herdrSession) output.herdrSession = herdrSession;
+  return { ok: true, exitCode: 0, output };
+}
+
+function buildHerdrDispatchSpec(ctx, opts, message, target) {
+  const paneId = target.pane.pane_id;
+  const herdrSession = target.herdrSession || opts.herdrSession || ctx.wsConfig.herdrSession || "";
+  const action = opts.herdrSubmit ? "submit" : "stage";
+  const promptText = buildDispatchPrompt(ctx.wsConfig, [message]);
+  const subargs = opts.herdrSubmit
+    ? ["agent", "prompt", paneId, promptText]
+    : ["pane", "send-text", paneId, promptText];
+  return { paneId, herdrSession, action, argv: buildHerdrSessionArgs(herdrSession, subargs) };
 }
 
 function dispatchCliHerdr(ctx, opts, message) {
@@ -326,20 +340,23 @@ function dispatchCliHerdr(ctx, opts, message) {
   }
   const cwd = resolveWorkspaceCwd(ctx);
   const spawnImpl = resolveSpawn(ctx);
-  const target = findHerdrTargetPane({ herdrBin, herdrPane: opts.herdrPane || "", cwd, platform, spawnImpl });
+  const target = findHerdrTargetPane({
+    herdrBin,
+    herdrSession: opts.herdrSession || ctx.wsConfig.herdrSession || "",
+    herdrPane: opts.herdrPane || "",
+    cwd,
+    platform,
+    spawnImpl,
+  });
   if (!target.ok) {
     const reason = target.reason === "pane_busy" ? "deferred_busy" : target.reason;
     return failDispatch(reason, { surface: "cli-herdr", workspace: ctx.ws.workspaceKey });
   }
 
-  const paneId = target.pane.pane_id;
-  const action = opts.herdrSubmit ? "submit" : "stage";
-  const promptText = buildDispatchPrompt(ctx.wsConfig, [message]);
-  const argv = opts.herdrSubmit ? ["agent", "prompt", paneId, promptText] : ["pane", "send-text", paneId, promptText];
-  if (opts.dryRun) return buildHerdrDryRun({ ctx, herdrBin, paneId, action, argv, message });
-
-  const run = execSyncSafe(spawnImpl, { bin: herdrBin, args: argv, cwd, timeout: 15_000 });
-  return buildHerdrDispatchOutcome({ ctx, herdrBin, message, paneId, action, argv, run });
+  const spec = buildHerdrDispatchSpec(ctx, opts, message, target);
+  if (opts.dryRun) return buildHerdrDryRun({ ctx, herdrBin, ...spec, message });
+  const run = execSyncSafe(spawnImpl, { bin: herdrBin, args: spec.argv, cwd, timeout: 15_000 });
+  return buildHerdrDispatchOutcome({ ctx, herdrBin, ...spec, message, run });
 }
 
 function resolveDispatchSurface(opts, wsConfig) {

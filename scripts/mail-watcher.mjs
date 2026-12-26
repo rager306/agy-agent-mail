@@ -154,11 +154,20 @@ const MODE_HANDLERS = {
   dispatch: runDispatchMode,
 };
 
+function resolveMergedModeOpts(opts, config, effectiveMode) {
+  return {
+    ...opts,
+    mode: effectiveMode,
+    cliModel: opts.cliModel || config.cliModel || "",
+    herdrSession: opts.herdrSession || config.herdrSession || "",
+  };
+}
+
 function buildModeContext(ctx, effectiveMode, triage) {
   const batch = triage.fresh.slice(0, MAX_DISPATCH_IDS);
   return {
     ...ctx,
-    opts: { ...ctx.opts, mode: effectiveMode, cliModel: ctx.opts.cliModel || ctx.config.cliModel || "" },
+    opts: resolveMergedModeOpts(ctx.opts, ctx.config, effectiveMode),
     spawnImpl: ctx.deps.spawnImpl ?? spawnSync,
     batch,
     summaries: batch.map(summarizeMessage),
