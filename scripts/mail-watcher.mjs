@@ -38,6 +38,7 @@ import {
   summarizeMessage,
   VALID_HARNESSES,
 } from "./watcher-args.mjs";
+import { annotateOnEarlyTriage, runConversationMode, selectUnannotatedEscalations } from "./watcher-conversation.mjs";
 import { findHerdrTargetPane, runDecisionTriageStep, runDispatchMode, runHerdrMode } from "./watcher-modes.mjs";
 import { acquireLock, emitNotifyResult, releaseLock, watcherKey } from "./watcher-state.mjs";
 
@@ -81,8 +82,15 @@ function loadPreviousWatcherState(statePath, now) {
   if (status.status === "error") return { error: true };
   const prev = status.status === "ok" && isPlainObject(status.value) ? status.value : {};
   const seenList = normalizeSeenIds(prev.seenIds);
+  const prevAnnotatedIds = normalizeSeenIds(prev.annotatedIds);
   const rawHist = Array.isArray(prev.dispatchHistory) ? prev.dispatchHistory : [];
-  return { error: false, prev, seenList, prevDispatches: rawHist.filter((ts) => isRecentDispatchTs(ts, now)) };
+  return {
+    error: false,
+    prev,
+    seenList,
+    prevAnnotatedIds,
+    prevDispatches: rawHist.filter((ts) => isRecentDispatchTs(ts, now)),
+  };
 }
 
 function isUnseenPeerMessage(msg, seenSet, selfAgentLower) {
@@ -94,9 +102,15 @@ function isUnseenPeerMessage(msg, seenSet, selfAgentLower) {
   return !from || from !== selfAgentLower;
 }
 
+function isExecGateEnforced(opts) {
+  if (opts.mode === "dispatch") return true;
+  if (opts.mode === "herdr" && opts.herdrSubmit) return true;
+  return opts.mode === "conversation" && opts.conversationCreate;
+}
+
 function selectFreshCandidates(messages, config, opts, seenList) {
   const classified = classifyInbox(messages);
-  const enforceExecGate = opts.mode === "dispatch" || (opts.mode === "herdr" && opts.herdrSubmit);
+  const enforceExecGate = isExecGateEnforced(opts);
   const candidates = enforceExecGate && !opts.dispatchAll ? classified.highOrUnacked : classified.sessionActionable;
   const seenSet = new Set(seenList);
   const selfLower = config.agent.toLowerCase();
@@ -132,7 +146,16 @@ async function dispatchByMode(ctx, triage) {
     nextSeen: normalizeSeenIds([...triage.activeSeenList, ...batch.map((m) => String(m.id))]),
     triageExtras: buildTriageExtras(triage),
   };
-  return ctx.opts.mode === "herdr" ? runHerdrMode(modeCtx) : runDispatchMode(modeCtx);
+  if (ctx.opts.mode === "herdr") return runHerdrMode(modeCtx);
+  if (ctx.opts.mode === "conversation") return runConversationMode(modeCtx);
+  return runDispatchMode(modeCtx);
+}
+
+function collectConversationEscalations(messages, config, opts, prevAnnotatedIds) {
+  if (opts.mode !== "conversation" || !opts.conversationAnnotate) return [];
+  if (!(opts.conversationAnchorId || config.conversationAnchorId)) return [];
+  const classified = classifyInbox(messages);
+  return selectUnannotatedEscalations(classified.sessionActionable, prevAnnotatedIds, config.agent.toLowerCase());
 }
 
 async function executeWatcherLocked(ctx) {
@@ -147,11 +170,22 @@ async function executeWatcherLocked(ctx) {
   if (!inboxRes.ok) return { silent: true, status: "fetch_failed", error: inboxRes.error, exitCode: 0 };
 
   const fresh = selectFreshCandidates(inboxRes.messages, ctx.config, ctx.opts, loaded.seenList);
-  if (fresh.length === 0) return { silent: true, status: "empty", exitCode: 0 };
+  const escalations = collectConversationEscalations(inboxRes.messages, ctx.config, ctx.opts, loaded.prevAnnotatedIds);
+  if (fresh.length === 0 && escalations.length === 0) return { silent: true, status: "empty", exitCode: 0 };
 
-  const runCtx = { ...ctx, ...loaded, fresh };
+  const runCtx = { ...ctx, ...loaded, fresh, escalations };
+  if (fresh.length === 0) {
+    return runConversationMode({
+      ...runCtx,
+      batch: [],
+      summaries: [],
+      activeSeenList: loaded.seenList,
+      nextSeen: loaded.seenList,
+      triageExtras: {},
+    });
+  }
   const triage = await runDecisionTriageStep(runCtx);
-  if (triage.earlyResult) return triage.earlyResult;
+  if (triage.earlyResult) return annotateOnEarlyTriage(runCtx, triage.earlyResult);
   return dispatchByMode(runCtx, triage);
 }
 

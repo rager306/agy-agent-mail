@@ -32,7 +32,8 @@ Install independently inside each OS boundary (never symlink plugins across `/mn
 | **`PreInvocation` & `Stop` guard (`agy`)** | `scripts/inbox-guard.mjs` | Bound to `rootConversationId \|\| parentConversationId \|\| conversationId` under `PLUGIN_DATA` / `os.tmpdir()`. Skips subagents (`isSubagentPayload` and `SYSTEM`/`SYSTEM_SDK` transcripts). `PreInvocation` polls at most once per `pollIntervalMs` (default `60 s`) and injects once only when the actionable (`high`/`urgent` unread or unacked) signature changes. `Stop` reminds once when unacknowledged `ack_required` messages remain. |
 | **In-process OMP extension (`omp`)** | `extensions/omp-agent-mail.mjs` | Native `oh-my-pi` / Pi extension reusing `scripts/mail-lib.mjs` via `session_start`, `before_agent_start`, `session_stop`, `mcp_notification`, and `session_switch`: updates the OMP status bar (`mail: Xu/Yack`), emits compact UI notifications, delivers Turn-1 and signature-change reminders, and blocks `session_stop` once per unacknowledged signature. |
 | **`/agent-mail` skill** | `skills/agent-mail/SKILL.md` | Teaches the 4-step cross-repo contract lifecycle (`[PROPOSED] -> [ACCEPTED] -> [DELIVERED] -> [VERIFIED]`), ACK etiquette, `mark_read: false` peek rules, and safe escalation boundaries. |
-| **Silent mail watcher** | `scripts/mail-watcher.mjs` | Zero-LLM polling CLI for Linux `systemd` timers and Windows Task Scheduler. Exits silently with 0 tokens when empty, deduplicates `seenIds`, ignores self-authored messages, and supports `--mode notify` (default), observable `--mode herdr` (stage or submit into idle Herdr panes), and hardened `--mode dispatch` for both `--harness agy` and `--harness omp` (sender/tag gates, `--worktree` isolation, 45m timeout, automatic `[FAILED]`/`[STALLED]` reply + webhook). |
+| **Silent mail watcher** | `scripts/mail-watcher.mjs` | Zero-LLM polling CLI for Linux `systemd` timers and Windows Task Scheduler. Exits silently with 0 tokens when empty, deduplicates `seenIds`, ignores self-authored messages, and supports `--mode notify` (default), observable `--mode herdr` (stage or submit into idle Herdr panes), native Antigravity `--mode conversation` (`ConversationService` stage/create/annotate with anti-race checks), and hardened `--mode dispatch` for both `--harness agy` and `--harness omp` (sender/tag gates, `--worktree` isolation, 45m timeout, automatic `[FAILED]`/`[STALLED]` reply + webhook). |
+| **Coordinator status & dispatch CLI** | `scripts/conv-status.mjs` | Read-only cross-workspace table (`workspace \| agent \| projectId \| active_conv \| runState \| updated \| mail_unread \| mail_unacked`) combining `ConversationService` and non-consuming `fetch_inbox` peeks, plus manual observable `dispatch --workspace ... --message-id <ID> [--dry-run]`. |
 
 ## Configuration
 
@@ -55,7 +56,14 @@ Recommended for mapping multiple repositories and git worktrees outside git with
   "dispatchAllowedFrom": ["coordinator"],
   "dispatchRequireTag": "[GO]",
   "workspaces": {
-    "/workspace/service-a": { "agent": "service-a", "role": "Core" },
+    "/workspace/service-a": {
+      "agent": "service-a",
+      "role": "Core",
+      "conversationProjectId": "project-uuid-a",
+      "conversationAnchorId": "anchor-conv-uuid-a",
+      "conversationModel": "flash",
+      "conversationTags": ["agent-mail", "hq-dispatch"]
+    },
     "C:\\work\\datalake": { "agent": "service-datalake", "role": "Datalake" }
   }
 }
@@ -96,6 +104,7 @@ Recommended for mapping multiple repositories and git worktrees outside git with
 - `AGY_AGENT_MAIL_DISPATCH_REQUIRE_TAG` (required subject/first-line tag such as `[GO]` for `herdr --herdr-submit` and `dispatch`)
 - `AGY_AGENT_MAIL_WEBHOOK_URL` (optional HTTP(S) webhook for `mail-watcher.mjs --mode notify`, blocked injection alerts, and failed `--mode dispatch` alerts)
 - `AGY_AGENT_MAIL_DECISION_TRIAGE` (`on` / `off`, optional opt-in `gemini-decision-2` inbox triage for `mail-watcher.mjs`; can also be set via `mailWatcher.enabled: true` in `~/.gemini/config/decision.json` or `~/.omp/agent/decision.json`, or `--decision-triage` / `--no-decision-triage`)
+- `AGY_AGENT_MAIL_CONVERSATION_PROJECT_ID` / `AGY_AGENT_MAIL_CONVERSATION_ENVIRONMENT_ID` / `AGY_AGENT_MAIL_CONVERSATION_ANCHOR_ID` / `AGY_AGENT_MAIL_CONVERSATION_MODEL` / `AGY_AGENT_MAIL_CONVERSATION_TAGS` (optional overrides for `--mode conversation` and `conv-status.mjs`; `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are read strictly from environment variables and validated as loopback-only)
 
 ## Silent Mail Watcher Setup
 
@@ -103,6 +112,8 @@ Recommended for mapping multiple repositories and git worktrees outside git with
 
 - **`--mode notify` (default, 0 LLM tokens):** prints compact JSON and optionally POSTs to `AGY_AGENT_MAIL_WEBHOOK_URL` / `--webhook-env`.
 - **`--mode herdr` (observable supervised mode):** locates an idle Herdr pane via `herdr agent list` / `herdr pane list`, emits a best-effort toast (`herdr notification show`), and stages the prompt without submitting (`--herdr-stage`, default via `herdr pane send-text`) or submits explicitly (`--herdr-submit` via `herdr agent prompt`, gated by `dispatchAllowedFrom` + `dispatchRequireTag` + cooldown/hourly cap). If no idle pane is available or Herdr is offline, `seenIds` are NOT consumed so the next poll retries automatically (pass `--herdr-fallback-notify` to fall back to notify output instead).
+- **`--mode conversation` (native Antigravity `ConversationService` channel):** connects exclusively to loopback `ANTIGRAVITY_LS_ADDRESS` using env-only `ANTIGRAVITY_CSRF_TOKEN` (`DeleteConversation` is strictly unimplemented). Defaults to safe `--conversation-stage` preview without consuming `seenIds`. Opt-in `--conversation-create` enforces `dispatchAllowedFrom`, `dispatchRequireTag`, optional `--decision-triage`, cooldown, `maxPerHour`, required `conversationProjectId` (refusing `"default-cli-project"` without `--allow-default-project`), and anti-race pre-flight (`deferred_busy` when anchor or `["agent-mail", config.agent]` conversation is `RUN_STATE_RUNNING` / `RUN_STATE_CANCELLING`). Opt-in `--conversation-annotate` stars and appends `"needs-attention"` to `conversationAnchorId`'s `annotations.tags` (preserving existing tags) on `[BLOCKED]` or high/urgent unacked messages. Pass `--conversation-fallback-notify` to fall back to notify when the local Antigravity LS is unavailable.
+- **Coordinator CLI (`scripts/conv-status.mjs`):** run inside an active `agy` session to inspect all configured workspaces (`node scripts/conv-status.mjs --all-workspaces [--json]`) or manually create a single observable conversation for a gated `[GO]` message (`node scripts/conv-status.mjs dispatch --workspace <path|agent> --message-id <ID> [--model flash] [--dry-run]`).
 - **`--mode dispatch` (opt-in headless mode):** supports `--harness <agy|omp>`, `--allow-from`, `--require-tag`, `--agy-mode <accept-edits|auto|plan>`, `--print-timeout <duration>`, `--omp-bin <bin>`, `--omp-only-mcp <csv|none>` (defaults to `agent-mail` under `--harness omp`), `--omp-max-time <duration>`, `--omp-auto-approve`, `--dispatch-timeout-ms` up to `2700000` (45 minutes), and `--worktree` (detached git worktree under `<watcherDir>/worktrees/`, auto-cleaned only when completely clean and preserved on edits/failures). On non-zero exit, signal, or timeout, automatically posts `[FAILED]` / `[STALLED]` back to Agent Mail (`reply_message` with `send_message` fallback, redacted stderr tail + worktree path) and fires `webhookUrl`.
 - **Opt-in `--decision-triage` (`gemini-decision-2`):** runs strictly **after** hard `allowFrom` / `requireTag` gates (never weakens deterministic floors) using one batched `v1beta/decisions` call (`inj_<id>` `noul`, `route_<id>` `choice` via `criteria`: `{ dispatch_worker, ignore, notify_only, stage_herdr }`, `urg_<id>` `score`). Refuses execution and emits `agent_mail_injection_blocked` (+ optional webhook) when prompt injection is detected (`>= 0.65`), safely downgrades high-confidence non-`ack_required` `notify_only` / `ignore` chatter, reads non-secret shared config from `~/.gemini/config/decision.json` (or `~/.omp/agent/decision.json`, refusing literal `apiKey` and supporting optional `"apiKeyEnvFile"` fallback), and fails open to deterministic watcher behavior on API errors or timeouts.
 

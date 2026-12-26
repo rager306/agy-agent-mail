@@ -18,6 +18,7 @@ export const VALID_HARNESSES = new Set(["agy", "omp"]);
 export const PRINT_TIMEOUT_RE = /^(?:0|(?:\d+(?:ms|s|m|h))+)$/;
 export const OMP_MAX_TIME_RE = /^(?:[1-9]\d*(?:\.\d+)?|\d*\.\d*[1-9]\d*)(?:[smh])?$/;
 export const OMP_ONLY_MCP_RE = /^[a-zA-Z0-9._,-]+$/;
+export const SAFE_CONV_MODEL_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 
 function parsePositiveInt(raw, fallback, min, max) {
   const n = Number.parseInt(String(raw ?? "").trim(), 10);
@@ -51,6 +52,13 @@ function createDefaultWatcherOpts() {
     herdrPane: "",
     herdrSubmit: false,
     herdrFallbackNotify: false,
+    conversationCreate: false,
+    conversationAnnotate: false,
+    conversationFallbackNotify: false,
+    conversationModel: "",
+    conversationProjectId: "",
+    conversationAnchorId: "",
+    allowDefaultProject: false,
     worktree: false,
     allowFrom: [],
     requireTag: "",
@@ -105,6 +113,21 @@ const BOOL_FLAG_SETTERS = {
   "--herdr-fallback-notify": (o) => {
     o.herdrFallbackNotify = true;
   },
+  "--conversation-create": (o) => {
+    o.conversationCreate = true;
+  },
+  "--conversation-stage": (o) => {
+    o.conversationCreate = false;
+  },
+  "--conversation-annotate": (o) => {
+    o.conversationAnnotate = true;
+  },
+  "--conversation-fallback-notify": (o) => {
+    o.conversationFallbackNotify = true;
+  },
+  "--allow-default-project": (o) => {
+    o.allowDefaultProject = true;
+  },
   "--omp-auto-approve": (o) => {
     o.ompAutoApprove = true;
   },
@@ -120,6 +143,7 @@ function setModeOpt(o, val) {
   const m = String(val).trim().toLowerCase();
   if (m === "dispatch") o.mode = "dispatch";
   else if (m === "herdr") o.mode = "herdr";
+  else if (m === "conversation") o.mode = "conversation";
   else o.mode = "notify";
 }
 
@@ -175,6 +199,16 @@ const VALUE_FLAG_SETTERS = {
   },
   "--herdr-pane": (o, v) => {
     o.herdrPane = v.trim();
+  },
+  "--conversation-model": (o, v) => {
+    const val = String(v).trim();
+    if (SAFE_CONV_MODEL_RE.test(val)) o.conversationModel = val;
+  },
+  "--conversation-project-id": (o, v) => {
+    o.conversationProjectId = String(v).trim();
+  },
+  "--conversation-anchor-id": (o, v) => {
+    o.conversationAnchorId = String(v).trim();
   },
   "--allow-from": (o, v) => {
     o.allowFrom.push(...splitCsv(v));
@@ -328,13 +362,21 @@ export function printWatcherHelp() {
       "Options:",
       "  --cwd <dir>                    Workspace directory for config/worktree lookup",
       "  --config <file>                Explicit agent-mail.json config path",
-      "  --mode <notify|herdr|dispatch> notify (default), herdr (supervised), or dispatch",
+      "  --mode <notify|herdr|dispatch|conversation> Watcher output/execution mode (default: notify)",
       "  --harness <agy|omp>            Dispatch CLI harness (default: agy)",
       "  --herdr-bin <bin>              Herdr CLI binary (default: herdr)",
       "  --herdr-pane <paneId>          Explicit Herdr pane ID (e.g. w1:p1)",
       "  --herdr-stage                  In herdr mode, stage prompt without submitting (default)",
       "  --herdr-submit                 In herdr mode, submit via herdr agent prompt",
       "  --herdr-fallback-notify        In herdr mode, fall back to notify if no idle pane",
+      "  --conversation-stage           In conversation mode, preview without creating (default)",
+      "  --conversation-create          In conversation mode, create via ConversationService",
+      "  --conversation-annotate        Star + tag needs-attention on anchor for [BLOCKED]/high-ACK",
+      "  --conversation-fallback-notify Fall back to notify if Antigravity LS is unavailable",
+      "  --conversation-model <model>   Model alias/ID for CreateConversation (default: flash)",
+      "  --conversation-project-id <id> Override target Antigravity projectId",
+      "  --conversation-anchor-id <id>  Override target Antigravity anchor conversationId",
+      "  --allow-default-project        Allow CreateConversation on default-cli-project",
       "  --webhook-env <ENV_VAR>        Env var holding optional HTTP(S) webhook URL",
       "  --agy-bin <bin>                Executable for --harness agy dispatch (default: agy)",
       "  --agy-mode <mode>              Pass --mode <accept-edits|auto|plan> to agy",

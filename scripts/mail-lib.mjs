@@ -5,6 +5,9 @@
 
 export {
   collectWorkspaceCandidates,
+  DEFAULT_CONVERSATION_MODEL,
+  DEFAULT_CONVERSATION_TAGS,
+  listConfiguredWorkspaces,
   loadAgentMailConfig,
   matchGlobalWorkspaceEntry,
   resolveGitWorktreeParent,

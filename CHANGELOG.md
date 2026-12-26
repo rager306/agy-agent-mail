@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0
+
+- **Native Antigravity `ConversationService` channel (`scripts/conv-client.mjs`, `scripts/watcher-conversation.mjs`, `scripts/conv-status.mjs`):**
+  - Added zero-dependency Connect HTTP+JSON client `scripts/conv-client.mjs` with a strict 4-method allowlist (`ListConversations`, `GetConversation`, `CreateConversation`, `UpdateConversation`; `DeleteConversation` omitted), loopback-only host validation (`127.0.0.1`, `localhost`, `[::1]`), env-only credential resolution (`ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`), active-CSRF redaction in errors/logs, UTF-16 `.toWellFormed()` sanitization, proto3 empty-field normalization, and sandbox-block (`ls_sandbox_blocked`) classification.
+  - Extended `scripts/mail-config.mjs` with optional `conversationProjectId`, `conversationEnvironmentId` (requires `conversationProjectId`), `conversationAnchorId`, `conversationModel` (default `"flash"`), `conversationTags` (default `["agent-mail", "hq-dispatch"]`), and `listConfiguredWorkspaces`, ignoring untrusted repo-local `.agents/agent-mail.json` overrides for project/environment/anchor IDs.
+  - Added `--mode conversation` (`--conversation-stage` default, `--conversation-create`, `--conversation-annotate`, `--conversation-fallback-notify`, `--conversation-model`, `--conversation-project-id`, `--conversation-anchor-id`, `--allow-default-project`) to `scripts/mail-watcher.mjs` reusing `dispatchAllowedFrom`, `dispatchRequireTag`, `--decision-triage`, cooldown, `maxPerHour`, and PID locks, with anti-race `deferred_busy` checks and idempotent `annotations.tags` merging.
+  - Added coordinator CLI `scripts/conv-status.mjs` (`status` with deduplicated `fetch_inbox` peeks and batched `ListConversations`, plus manual observable `dispatch --workspace <path|agent> --message-id <ID> [--dry-run]`).
+
 ## 1.4.0
 
 - **Antigravity `1.6.x` operational guidance (`skills/agent-mail/SKILL.md`, `README.md`):** Documented why `agy-agent-mail` avoids upstream `#2767` cross-process `send_message` ghost-turn races, `agy >= 1.6.0` Auto-mode `readOnlyHint: true` auto-approval for read-only inbox peeks, and `#2614` (`agy mcp remove <name>` over `"disabled": true` in headless `agy -p` dispatch runs).

@@ -22,6 +22,9 @@ import {
 const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/i;
 const REPO_ALLOWED_TOKEN_ENV_RE = /^(?:AGY_AGENT_MAIL_|AGENT_MAIL_)[A-Z0-9_]*$/i;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+export const DEFAULT_CONVERSATION_MODEL = "flash";
+export const DEFAULT_CONVERSATION_TAGS = Object.freeze(["agent-mail", "hq-dispatch"]);
 
 function pushTrimmedString(out, value) {
   if (typeof value === "string" && value.trim()) out.push(value.trim());
@@ -310,6 +313,73 @@ function hasNonEmptyValue(v) {
   return v.length > 0;
 }
 
+function readTrimmedObjField(obj, field) {
+  return typeof obj?.[field] === "string" ? obj[field].trim() : "";
+}
+
+function resolveTrustedConversationField(ctx, envKey, field) {
+  const fromEnv = readTrimmedObjField(ctx.env, envKey);
+  if (fromEnv) return fromEnv;
+  if (ctx.explicitConfig) {
+    const fromExplicit = readTrimmedObjField(ctx.repoRaw, field);
+    if (fromExplicit) return fromExplicit;
+  }
+  return readTrimmedObjField(ctx.globalWorkspaceRaw, field) || readTrimmedObjField(ctx.globalObj, field);
+}
+
+function resolveTrustedConversationRaw(ctx, envKey, field) {
+  if (ctx.env[envKey] !== undefined && String(ctx.env[envKey]).trim()) return ctx.env[envKey];
+  if (ctx.explicitConfig && ctx.repoRaw?.[field] !== undefined) return ctx.repoRaw[field];
+  return pickGlobalLayerField(ctx.globalWorkspaceRaw, ctx.globalObj, field);
+}
+
+function normalizeConversationModel(raw) {
+  const candidate = String(raw ?? "").trim();
+  return candidate && SAFE_MODEL_ID_RE.test(candidate) ? candidate : DEFAULT_CONVERSATION_MODEL;
+}
+
+function normalizeConversationTags(raw) {
+  const list = normalizeStringList(raw);
+  if (list.length === 0) return [...DEFAULT_CONVERSATION_TAGS];
+  const out = [];
+  const seen = new Set();
+  for (const tag of list) {
+    const clean = tag.slice(0, 64);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 16) break;
+  }
+  return out.length > 0 ? out : [...DEFAULT_CONVERSATION_TAGS];
+}
+
+function resolveConversationFields(ctx) {
+  const conversationProjectId = resolveTrustedConversationField(
+    ctx,
+    "AGY_AGENT_MAIL_CONVERSATION_PROJECT_ID",
+    "conversationProjectId",
+  );
+  const rawEnvId = resolveTrustedConversationField(
+    ctx,
+    "AGY_AGENT_MAIL_CONVERSATION_ENVIRONMENT_ID",
+    "conversationEnvironmentId",
+  );
+  const conversationAnchorId = resolveTrustedConversationField(
+    ctx,
+    "AGY_AGENT_MAIL_CONVERSATION_ANCHOR_ID",
+    "conversationAnchorId",
+  );
+  const rawModel = resolveTrustedConversationRaw(ctx, "AGY_AGENT_MAIL_CONVERSATION_MODEL", "conversationModel");
+  const rawTags = resolveTrustedConversationRaw(ctx, "AGY_AGENT_MAIL_CONVERSATION_TAGS", "conversationTags");
+  return {
+    conversationProjectId,
+    conversationEnvironmentId: conversationProjectId ? rawEnvId : "",
+    conversationAnchorId,
+    conversationModel: normalizeConversationModel(rawModel),
+    conversationTags: normalizeConversationTags(rawTags),
+  };
+}
+
 function resolveDispatchSecurity(ctx) {
   const { env, globalWorkspaceRaw, globalObj, repoRaw, explicitConfig } = ctx;
   const dispatchAllowedFrom = resolveNonWeakeningPolicy({
@@ -410,6 +480,14 @@ export function loadAgentMailConfig(opts = {}) {
     repoRaw: repoInfo.repoRaw,
     explicitConfig: repoInfo.explicitConfig,
   });
+  const conversation = resolveConversationFields({
+    env,
+    globalWorkspaceRaw,
+    globalObj,
+    repoRaw: repoInfo.repoRaw,
+    merged,
+    explicitConfig: repoInfo.explicitConfig,
+  });
   const authToken = resolveBearerAuthToken({
     env,
     repoRaw: repoInfo.repoRaw,
@@ -433,5 +511,79 @@ export function loadAgentMailConfig(opts = {}) {
     ...core,
     authToken,
     ...security,
+    ...conversation,
   };
+}
+
+function loadGlobalMapSource(opts, env) {
+  if (typeof opts.configPath === "string" && opts.configPath.trim()) {
+    const resolved = path.resolve(opts.configPath.trim());
+    const parsed = readJsonFileSafe(resolved);
+    return { sourcePath: resolved, rootObj: isPlainObject(parsed) ? parsed : null };
+  }
+  const { globalConfigPath, globalObj } = loadGlobalConfigFile(env, opts.homeDir);
+  return { sourcePath: globalObj ? globalConfigPath : "", rootObj: globalObj };
+}
+
+function buildWorkspaceEntryConfig(workspaceKey, entry, rootObj, opts, env) {
+  const merged = mergeConfigLayers(rootObj, entry, null);
+  const enabled = resolveEnabledFlag(env, merged);
+  const urls = resolveServerUrls(env, null, entry, rootObj);
+  const core = resolveCoreFields(env, merged, opts.defaultTimeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS);
+  const security = resolveDispatchSecurity({
+    env,
+    globalWorkspaceRaw: entry,
+    globalObj: rootObj,
+    repoRaw: null,
+    explicitConfig: false,
+  });
+  const conversation = resolveConversationFields({
+    env,
+    globalWorkspaceRaw: entry,
+    globalObj: rootObj,
+    repoRaw: null,
+    merged,
+    explicitConfig: false,
+  });
+  const authToken = resolveBearerAuthToken({
+    env,
+    repoRaw: null,
+    globalWorkspaceRaw: entry,
+    globalObj: rootObj,
+    explicitConfig: false,
+    serverUrl: urls.serverUrl,
+    globalServerUrl: urls.globalServerUrl,
+    serverUrlFromRepo: false,
+    trustRepoServer: false,
+  });
+  return {
+    configured: isMailConfigComplete(enabled, urls.serverUrl, core),
+    enabled,
+    hasFileConfig: true,
+    sourcePath: opts.sourcePath || "",
+    matchedWorkspaceKey: workspaceKey,
+    workspaceDir: workspaceKey,
+    serverUrl: urls.serverUrl,
+    ...core,
+    authToken,
+    ...security,
+    ...conversation,
+  };
+}
+
+export function listConfiguredWorkspaces(opts = {}) {
+  const { env } = resolveLoadOptions(opts);
+  const { sourcePath, rootObj } = loadGlobalMapSource(opts, env);
+  if (!rootObj || !isPlainObject(rootObj.workspaces)) {
+    return { sourcePath, hasGlobalConfig: Boolean(rootObj), workspaces: [] };
+  }
+  const workspaces = [];
+  for (const [workspaceKey, entry] of Object.entries(rootObj.workspaces)) {
+    if (!isPlainObject(entry)) continue;
+    workspaces.push({
+      workspaceKey,
+      config: buildWorkspaceEntryConfig(workspaceKey, entry, rootObj, { ...opts, sourcePath }, env),
+    });
+  }
+  return { sourcePath, hasGlobalConfig: true, workspaces };
 }
