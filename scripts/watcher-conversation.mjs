@@ -193,7 +193,7 @@ function buildCreatePayload(config, opts, batch, projectId) {
     title: buildConversationTitle(batch),
     model,
     tags: buildConversationTags(config),
-    prompt: [{ text: buildDispatchPrompt(config, batch) }],
+    prompt: [{ text: buildDispatchPrompt(config, batch, opts) }],
   };
   if (projectId) payload.projectId = projectId;
   if (environmentId) payload.environmentId = environmentId;

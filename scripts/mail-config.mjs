@@ -24,6 +24,7 @@ const REPO_ALLOWED_TOKEN_ENV_RE = /^(?:AGY_AGENT_MAIL_|AGENT_MAIL_)[A-Z0-9_]*$/i
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 export const SAFE_HERDR_SESSION_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+export const DEFAULT_AUTONOMOUS_TAG = "[GO]";
 export const DEFAULT_CONVERSATION_MODEL = "flash";
 export const DEFAULT_CONVERSATION_TAGS = Object.freeze(["agent-mail", "hq-dispatch"]);
 export const VALID_SURFACES = Object.freeze([
@@ -423,6 +424,15 @@ function resolveConversationFields(ctx) {
   };
 }
 
+function resolveAutonomousPolicy(ctx) {
+  const rawFrom = resolveTrustedConversationRaw(ctx, "AGY_AGENT_MAIL_AUTONOMOUS_FROM", "autonomousExecuteFrom");
+  const rawTag = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_AUTONOMOUS_TAG", "autonomousExecuteTag");
+  return {
+    autonomousExecuteFrom: normalizeStringList(rawFrom),
+    autonomousExecuteTag: rawTag || DEFAULT_AUTONOMOUS_TAG,
+  };
+}
+
 function resolveDispatchSecurity(ctx) {
   const { env, globalWorkspaceRaw, globalObj, repoRaw, explicitConfig } = ctx;
   const dispatchAllowedFrom = resolveNonWeakeningPolicy({
@@ -439,7 +449,7 @@ function resolveDispatchSecurity(ctx) {
     explicitConfig,
     hasValue: hasNonEmptyValue,
   });
-  return { dispatchAllowedFrom, dispatchRequireTag };
+  return { dispatchAllowedFrom, dispatchRequireTag, ...resolveAutonomousPolicy(ctx) };
 }
 
 function resolveServerUrls(env, repoRaw, globalWorkspaceRaw, globalObj) {

@@ -26,6 +26,7 @@ import {
   buildDispatchArgv,
   buildDispatchPrompt,
   buildHerdrFyiPrompt,
+  isAutonomousGoBatch,
   isFyiOnlyBatch,
   MAX_DISPATCH_IDS,
   normalizeSeenIds,
@@ -477,6 +478,7 @@ function buildHerdrDryRunResult(ctx, paneId, cmd, herdrSession = "") {
     ...ctx.triageExtras,
     messages: ctx.summaries,
   };
+  if (cmd.autonomous) output.autonomous = true;
   if (herdrSession) output.herdrSession = herdrSession;
   return { silent: false, status: "dry_run_herdr", output, exitCode: 0 };
 }
@@ -487,7 +489,7 @@ const HERDR_SUCCESS_META = {
   fyi_submit: { event: "agent_mail_herdr_fyi_submitted", status: "herdr_fyi_submitted" },
 };
 
-function persistAndBuildHerdrSuccess({ ctx, paneId, action, toast, herdrSession = "" }) {
+function persistAndBuildHerdrSuccess({ ctx, paneId, action, autonomous = false, toast, herdrSession = "" }) {
   const isSubmit = ctx.opts.herdrSubmit;
   const nextHistory = isSubmit ? [...ctx.prevDispatches, ctx.now] : ctx.prevDispatches;
   const patch = { seenIds: ctx.nextSeen, dispatchHistory: nextHistory, lastPollTs: ctx.now };
@@ -502,6 +504,7 @@ function persistAndBuildHerdrSuccess({ ctx, paneId, action, toast, herdrSession 
     ...ctx.triageExtras,
     messages: ctx.summaries,
   };
+  if (autonomous) output.autonomous = true;
   if (herdrSession) output.herdrSession = herdrSession;
   return { silent: false, status: meta.status, output, exitCode: 0 };
 }
@@ -561,13 +564,21 @@ function executeHerdrDelivery(ctx, paneId, herdrSession, cmd) {
       summaries: ctx.summaries,
     });
   }
-  return persistAndBuildHerdrSuccess({ ctx, paneId, action: cmd.action, toast, herdrSession });
+  return persistAndBuildHerdrSuccess({
+    ctx,
+    paneId,
+    action: cmd.action,
+    autonomous: cmd.autonomous === true,
+    toast,
+    herdrSession,
+  });
 }
 
 function resolveHerdrPromptSpec(opts, config, batch) {
   const isFyi = Boolean(opts.herdrSubmit && opts.herdrFyiSubmit && isFyiOnlyBatch(batch));
-  const promptText = isFyi ? buildHerdrFyiPrompt(config, batch) : buildDispatchPrompt(config, batch);
-  return { isFyi, promptText };
+  const autonomous = !isFyi && isAutonomousGoBatch(batch, config, opts);
+  const promptText = isFyi ? buildHerdrFyiPrompt(config, batch) : buildDispatchPrompt(config, batch, opts);
+  return { isFyi, autonomous, promptText };
 }
 
 export async function runHerdrMode(ctx) {
@@ -588,8 +599,8 @@ export async function runHerdrMode(ctx) {
 
   const paneId = target.pane.pane_id;
   const herdrSession = resolvePreferredSession(target.herdrSession, requestedSession);
-  const { isFyi, promptText } = resolveHerdrPromptSpec(opts, config, batch);
-  const cmd = buildHerdrCommand({ opts, paneId, promptText, herdrSession, isFyi });
+  const { isFyi, autonomous, promptText } = resolveHerdrPromptSpec(opts, config, batch);
+  const cmd = { ...buildHerdrCommand({ opts, paneId, promptText, herdrSession, isFyi }), autonomous };
   if (opts.dryRun) return buildHerdrDryRunResult(ctx, paneId, cmd, herdrSession);
   return executeHerdrDelivery(ctx, paneId, herdrSession, cmd);
 }

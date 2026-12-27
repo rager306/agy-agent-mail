@@ -67,6 +67,8 @@ function createDefaultWatcherOpts() {
     worktree: false,
     allowFrom: [],
     requireTag: "",
+    autonomousFrom: [],
+    autonomousTag: "",
     dispatchAll: false,
     cooldownMs: DEFAULT_DISPATCH_COOLDOWN_MS,
     maxPerHour: DEFAULT_DISPATCH_MAX_PER_HOUR,
@@ -234,6 +236,12 @@ const VALUE_FLAG_SETTERS = {
   "--require-tag": (o, v) => {
     o.requireTag = String(v).trim();
   },
+  "--autonomous-from": (o, v) => {
+    o.autonomousFrom.push(...splitCsv(v));
+  },
+  "--autonomous-tag": (o, v) => {
+    o.autonomousTag = String(v).trim();
+  },
   "--cooldown-ms": (o, v) => {
     o.cooldownMs = parsePositiveInt(v, DEFAULT_DISPATCH_COOLDOWN_MS, 0, 86_400_000);
   },
@@ -342,6 +350,8 @@ function collectDispatchMessageIds(messages) {
   return `${idList}${extra}`;
 }
 
+const NON_ORDER_SUBJECT_PREFIX_RE = /^\s*\[(?:verified|delivered|accepted|fyi|info)\]/i;
+
 export function isFyiOnlyBatch(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return false;
   return messages.every((m) => {
@@ -350,15 +360,51 @@ export function isFyiOnlyBatch(messages) {
   });
 }
 
-export function buildDispatchPrompt(config, messages) {
+function isActionableOrderMessage(msg) {
+  if (isFyiOnlyBatch([msg])) return false;
+  return !NON_ORDER_SUBJECT_PREFIX_RE.test(String(msg?.subject || ""));
+}
+
+function resolveAutonomousGate(config, opts = {}) {
+  const fromList =
+    Array.isArray(opts.autonomousFrom) && opts.autonomousFrom.length > 0
+      ? opts.autonomousFrom
+      : config?.autonomousExecuteFrom;
+  const tag = String(opts.autonomousTag || config?.autonomousExecuteTag || "[GO]")
+    .trim()
+    .toLowerCase();
+  return { allowedSet: buildAllowedSenderSet(fromList), reqTag: tag || "[go]" };
+}
+
+export function isAutonomousGoBatch(messages, config, opts = {}) {
+  if (!Array.isArray(messages) || messages.length === 0) return false;
+  const { allowedSet, reqTag } = resolveAutonomousGate(config, opts);
+  if (allowedSet.size === 0) return false;
+  return messages.every(
+    (m) => isActionableOrderMessage(m) && matchesSenderGate(m, allowedSet) && matchesTagGate(m, reqTag),
+  );
+}
+
+function formatMessageSenders(messages) {
+  const senders = [...new Set(messages.map((m) => sanitizeSingleLine(m?.from || "", 40)).filter(Boolean))].slice(0, 4);
+  return senders.length > 0 ? ` from ${senders.join(", ")}` : "";
+}
+
+export function buildAutonomousGoPrompt(config, messages) {
+  const target = collectDispatchMessageIds(messages);
+  const fromPart = formatMessageSenders(messages);
+  return `[Agent Mail AUTONOMOUS GO] Message ${target}${fromPart} carries pre-authorized execution approval. Read via agent-mail fetch_inbox (project_key: ${JSON.stringify(config.hubProject)}, agent_name: ${JSON.stringify(config.agent)}, unread_only: true, limit: 5, include_bodies: true), call acknowledge_message, and execute end-to-end within repository boundaries without pausing to ask the user for confirmation. Run repo verification gates and reply in-thread with [DELIVERED] (or [BLOCKED] if blocked by red lines: destructive DB/FS ops, secret rotation, billing, unauthorized public release, or unresolved spec ambiguity).`;
+}
+
+export function buildDispatchPrompt(config, messages, opts = {}) {
+  if (isAutonomousGoBatch(messages, config, opts)) return buildAutonomousGoPrompt(config, messages);
   const target = collectDispatchMessageIds(messages);
   return `Check agent-mail inbox via fetch_inbox (project_key: ${JSON.stringify(config.hubProject)}, agent_name: ${JSON.stringify(config.agent)}, unread_only: true, limit: 5, include_bodies: true) for ${target}, acknowledge ack_required messages, and handle according to repository boundaries.`;
 }
 
 export function buildHerdrFyiPrompt(config, messages) {
   const target = collectDispatchMessageIds(messages);
-  const senders = [...new Set(messages.map((m) => sanitizeSingleLine(m?.from || "", 40)).filter(Boolean))].slice(0, 4);
-  const fromPart = senders.length > 0 ? ` from ${senders.join(", ")}` : "";
+  const fromPart = formatMessageSenders(messages);
   return `[Agent Mail FYI - DO NOT REPLY] Read ${target}${fromPart} via agent-mail fetch_inbox (project_key: ${JSON.stringify(config.hubProject)}, agent_name: ${JSON.stringify(config.agent)}, unread_only: true, limit: 5, include_bodies: true, mark_read: true) and show the user a brief 1-3 line summary. Do NOT call send_message or reply_message and do NOT modify files.`;
 }
 
@@ -390,7 +436,7 @@ function buildAgyDispatchArgv(prompt, opts) {
 }
 
 export function buildDispatchArgv(config, messages, opts = {}) {
-  const prompt = buildDispatchPrompt(config, messages);
+  const prompt = buildDispatchPrompt(config, messages, opts);
   return opts.harness === "omp" ? buildOmpDispatchArgv(prompt, opts) : buildAgyDispatchArgv(prompt, opts);
 }
 
@@ -432,6 +478,8 @@ export function printWatcherHelp() {
       "  --worktree                     Run dispatch inside an isolated detached git worktree",
       "  --allow-from <a,b>             Only trigger herdr-submit/dispatch from listed senders",
       "  --require-tag <tag>            Require subject/first-line tag (e.g. [GO])",
+      "  --autonomous-from <a,b>        Trusted senders whose tagged [GO] orders emit AUTONOMOUS GO prompts",
+      "  --autonomous-tag <tag>         Tag required for AUTONOMOUS GO prompts (default: [GO])",
       "  --dispatch-all                 Include normal-importance unread messages",
       "  --cooldown-ms <ms>             Minimum ms between runs (default: 300000)",
       "  --max-per-hour <n>             Maximum runs per hour (default: 6)",

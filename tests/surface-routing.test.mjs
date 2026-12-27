@@ -646,3 +646,87 @@ test("mail-watcher --herdr-fyi-submit delivers normal non-ACK peer replies as DO
   );
   assert.equal(repeat.status, "empty");
 });
+
+test("autonomousExecuteFrom isolates repo config and emits AUTONOMOUS GO only for trusted high/ACK [GO] orders", async (t) => {
+  const homeDir = makeTempDir("agy-herdr-auto-go-");
+  const repoAlpha = path.join(homeDir, "repo-alpha");
+  fs.mkdirSync(path.join(repoAlpha, ".agents"), { recursive: true });
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+
+  const inbox = new Map([
+    ["alpha", [{ id: 101, from: "coord", subject: "[GO] Execute Track 1A", importance: "high", ack_required: true }]],
+  ]);
+  const mailSrv = await startMailMockServer(inbox);
+  t.after(() => mailSrv.close());
+
+  writeGlobalMailConfig(homeDir, mailSrv.url, {
+    [repoAlpha]: {
+      agent: "alpha",
+      surface: "cli-herdr",
+      herdrSession: "alpha-sess",
+      dispatchAllowedFrom: ["coord", "beta"],
+      dispatchRequireTag: "",
+      autonomousExecuteFrom: ["coord"],
+      autonomousExecuteTag: "[GO]",
+    },
+  });
+  fs.writeFileSync(
+    path.join(repoAlpha, ".agents", "agent-mail.json"),
+    JSON.stringify({ autonomousExecuteFrom: ["evil-peer"], autonomousExecuteTag: "" }),
+  );
+
+  const env = makeIsolatedEnv(homeDir);
+  const cfg = loadAgentMailConfig({ cwd: repoAlpha, env, homeDir });
+  assert.deepEqual(cfg.autonomousExecuteFrom, ["coord"]);
+  assert.equal(cfg.autonomousExecuteTag, "[GO]");
+
+  const bySession = new Map([["alpha-sess", [makeNamedHerdrAgent(repoAlpha, "idle", "conv-alpha-1")]]]);
+  const calls = [];
+  const spawnImpl = (bin, args, options) => {
+    calls.push({ bin, args, cwd: options?.cwd, shell: options?.shell });
+    return bin === "herdr" ? routeNamedHerdrSpawn(args, bySession) : okSpawn("");
+  };
+
+  // Trusted [GO] order -> AUTONOMOUS GO prompt + autonomous: true
+  const goRes = await runWatcherOnce(
+    parseWatcherArgs(["--cwd", repoAlpha, "--mode", "auto", "--herdr-submit", "--herdr-fyi-submit"]),
+    env,
+    { homeDir, spawnImpl, nowMs: () => 1_700_000_000_000 },
+  );
+  assert.equal(goRes.status, "herdr_submitted");
+  assert.equal(goRes.output.autonomous, true);
+  const goPrompt = calls.find((c) => c.args[2] === "agent" && c.args[3] === "prompt").args[5];
+  assert.equal(goPrompt.includes("[Agent Mail AUTONOMOUS GO]"), true);
+  assert.equal(goPrompt.includes("without pausing to ask the user for confirmation"), true);
+
+  // [VERIFIED] Re: [GO] closure (even if high) or non-autonomous peer high message MUST NOT trigger AUTONOMOUS GO
+  calls.length = 0;
+  inbox.set("alpha", [
+    {
+      id: 102,
+      from: "coord",
+      subject: "[VERIFIED] Re: [GO] Execute Track 1A",
+      importance: "normal",
+      ack_required: false,
+    },
+  ]);
+  const verifiedFyi = await runWatcherOnce(
+    parseWatcherArgs(["--cwd", repoAlpha, "--mode", "auto", "--herdr-submit", "--herdr-fyi-submit"]),
+    env,
+    { homeDir, spawnImpl, nowMs: () => 1_700_000_400_000 },
+  );
+  assert.equal(verifiedFyi.status, "herdr_fyi_submitted");
+  assert.equal(verifiedFyi.output.autonomous, undefined);
+
+  calls.length = 0;
+  inbox.set("alpha", [{ id: 103, from: "beta", subject: "[GO] Peer attempt", importance: "high", ack_required: true }]);
+  const peerRes = await runWatcherOnce(
+    parseWatcherArgs(["--cwd", repoAlpha, "--mode", "auto", "--herdr-submit", "--herdr-fyi-submit"]),
+    env,
+    { homeDir, spawnImpl, nowMs: () => 1_700_000_800_000 },
+  );
+  assert.equal(peerRes.status, "herdr_submitted");
+  assert.equal(peerRes.output.autonomous, undefined);
+  const peerPrompt = calls.find((c) => c.args[2] === "agent" && c.args[3] === "prompt").args[5];
+  assert.equal(peerPrompt.includes("[Agent Mail AUTONOMOUS GO]"), false);
+});

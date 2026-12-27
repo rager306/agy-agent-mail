@@ -1,7 +1,7 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.8/schema.json",
   "files": {
-    "includes": ["**/*.mjs", "**/*.js", "**/*.json", "!**/node_modules", "!**/.git"]
+    "includes": ["**/*.mjs", "**/*.js", "**/*.json", "!**/node_modules", "!**/.git", "!**/.repowise"]
   },
   "formatter": {
     "enabled": true,

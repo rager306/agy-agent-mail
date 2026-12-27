@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.4
+
+- **Pre-authorized autonomous `[GO]` execution prompts (`scripts/mail-config.mjs`, `scripts/watcher-args.mjs`, `scripts/watcher-modes.mjs`, `skills/agent-mail/SKILL.md`):**
+  - Added trusted-only `autonomousExecuteFrom` (default `[]`, env `AGY_AGENT_MAIL_AUTONOMOUS_FROM`, CLI `--autonomous-from`) and `autonomousExecuteTag` (default `"[GO]"`, env `AGY_AGENT_MAIL_AUTONOMOUS_TAG`, CLI `--autonomous-tag`), isolated from untrusted `.agents/agent-mail.json`.
+  - When every message in a high-priority or `ack_required` batch comes from `autonomousExecuteFrom`, matches `autonomousExecuteTag`, and is not a closure reply (`[VERIFIED]`/`[DELIVERED]`/`[ACCEPTED]`/`[FYI]`), `buildDispatchPrompt` emits `[Agent Mail AUTONOMOUS GO]` instructing end-to-end execution through repo gates to `[DELIVERED]` without pausing for interactive confirmation (escalating `[BLOCKED]` only on destructive/secret/billing/public-release/ambiguity red lines), while normal non-ACK replies continue using `[Agent Mail FYI - DO NOT REPLY]`.
+  - Documented `[GO]` standing authorization and red-line boundaries in `skills/agent-mail/SKILL.md`.
+
 ## 1.6.3
 
 - **Lean inbox reads & thin-envelope guidance (`scripts/watcher-args.mjs`, `skills/agent-mail/SKILL.md`):**
