@@ -11,14 +11,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_RSS_WARN_MIB,
   formatCliServerRunState,
+  formatRssCell,
   matchHerdrWorkspacePane,
   probeAgyConversations,
   probeCliServer,
+  probeHerdrPaneProcessInfo,
   probeHerdrSnapshot,
 } from "./cli-surface.mjs";
 import { getConversation, isConversationBusy, listConversations, resolveConversationEnv } from "./conv-client.mjs";
 import { executeSurfaceDispatch, failDispatch } from "./conv-dispatch.mjs";
+import { DEFAULT_RECYCLE_MIN_RSS_MIB, executeHerdrRecycle, VALID_RESUME_MODES } from "./conv-recycle.mjs";
 import {
   attachStdoutEpipeHandler,
   classifyInbox,
@@ -73,6 +77,11 @@ function createDefaultStatusOpts() {
     requireTag: "",
     allowDefaultProject: false,
     timeoutMs: DEFAULT_WATCHER_TIMEOUT_MS,
+    rssWarnMiB: null,
+    minRssMiB: null,
+    resumeMode: "continue",
+    apply: false,
+    forceIdle: false,
     json: false,
     dryRun: false,
     help: false,
@@ -99,7 +108,13 @@ function splitCsv(raw) {
 function parseTimeoutMs(raw, fallback) {
   const n = Number.parseInt(String(raw).trim(), 10);
   if (!Number.isFinite(n)) return fallback;
-  return n >= 200 && n <= 15_000 ? n : fallback;
+  return n >= 200 && n <= 120_000 ? n : fallback;
+}
+
+function parseRssMiB(raw, fallback) {
+  const n = Number.parseInt(String(raw ?? "").trim(), 10);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(65_536, n);
 }
 
 const BOOL_SETTERS = {
@@ -129,6 +144,12 @@ const BOOL_SETTERS = {
   },
   "--herdr-stage": (o) => {
     o.herdrSubmit = false;
+  },
+  "--apply": (o) => {
+    o.apply = true;
+  },
+  "--force-idle": (o) => {
+    o.forceIdle = true;
   },
 };
 
@@ -203,12 +224,22 @@ const VALUE_SETTERS = {
   "--timeout-ms": (o, v) => {
     o.timeoutMs = parseTimeoutMs(v, o.timeoutMs);
   },
+  "--rss-warn-mib": (o, v) => {
+    o.rssWarnMiB = parseRssMiB(v, DEFAULT_RSS_WARN_MIB);
+  },
+  "--min-rss-mib": (o, v) => {
+    o.minRssMiB = parseRssMiB(v, DEFAULT_RECYCLE_MIN_RSS_MIB);
+  },
+  "--resume-mode": (o, v) => {
+    const m = String(v).trim().toLowerCase();
+    if (VALID_RESUME_MODES.has(m)) o.resumeMode = m;
+  },
 };
 
 export function parseConvStatusArgs(argv = process.argv.slice(2)) {
   const opts = createDefaultStatusOpts();
   const tokens = expandEqualsTokens(argv);
-  const hasSubcmd = tokens[0] === "dispatch" || tokens[0] === "status";
+  const hasSubcmd = tokens[0] === "dispatch" || tokens[0] === "status" || tokens[0] === "recycle";
   if (hasSubcmd) opts.command = tokens[0];
   for (let i = hasSubcmd ? 1 : 0; i < tokens.length; i += 1) {
     const arg = tokens[i];
@@ -474,14 +505,47 @@ function buildCliServerCells(config, probes) {
   };
 }
 
+function resolveEffectiveRssWarnMiB(opts, env) {
+  if (typeof opts.rssWarnMiB === "number") return opts.rssWarnMiB;
+  const envRaw = env?.AGY_AGENT_MAIL_RSS_WARN_MIB;
+  return envRaw != null && String(envRaw).trim() !== ""
+    ? parseRssMiB(envRaw, DEFAULT_RSS_WARN_MIB)
+    : DEFAULT_RSS_WARN_MIB;
+}
+
+function hasValidProcRss(proc) {
+  return Boolean(proc?.ok && proc.agyFound && proc.rssMiB !== null);
+}
+
+function formatHerdrProcFields(proc, warnMiB) {
+  return {
+    pid: proc.pid,
+    rss_mib: proc.rssMiB,
+    swap_mib: proc.swapMiB ?? 0,
+    uptime_s: proc.uptimeSec ?? null,
+    rss_warn: warnMiB > 0 && proc.rssMiB >= warnMiB,
+    rss: formatRssCell(proc.rssMiB, warnMiB),
+  };
+}
+
+function probeHerdrRowProcess({ hit, ws, probes, dir, platform }) {
+  return probeHerdrPaneProcessInfo({
+    ...probes.herdrProcOpts,
+    herdrSession: hit.herdrSession || ws.config.herdrSession || "",
+    paneId: hit.paneId,
+    cwd: dir,
+    platform,
+  });
+}
+
 function buildHerdrSurfaceCells(ws, probes, platform) {
   const dir = ws.config.workspaceDir || ws.workspaceKey;
   const hit = matchHerdrWorkspacePane(probes.herdr, dir, platform, ws.config.herdrSession || "");
-  return {
-    active_conv: hit.conversationId || hit.paneId || "-",
-    runState: hit.status,
-    updated: "-",
-  };
+  const base = { active_conv: hit.conversationId || hit.paneId || "-", runState: hit.status, updated: "-" };
+  if (!hit.pane || !probes.herdrProcOpts) return base;
+  const proc = probeHerdrRowProcess({ hit, ws, probes, dir, platform });
+  if (!hasValidProcRss(proc)) return base;
+  return { ...base, ...formatHerdrProcFields(proc, probes.rssWarnMiB ?? DEFAULT_RSS_WARN_MIB) };
 }
 
 function buildCliDispatchCells(config, probes) {
@@ -525,14 +589,19 @@ function truncateCell(val, max) {
 }
 
 export function formatStatusTable(rows) {
-  const widths = TABLE_COLUMNS.map((col) => {
-    const contentMax = rows.reduce((m, r) => Math.max(m, truncateCell(r[col.key], col.max).length), col.label.length);
+  const hasRss = rows.some((r) => typeof r.rss === "string" && r.rss && r.rss !== "-");
+  const cols = hasRss ? [...TABLE_COLUMNS, { key: "rss", label: "rss", max: 8 }] : TABLE_COLUMNS;
+  const widths = cols.map((col) => {
+    const contentMax = rows.reduce(
+      (m, r) => Math.max(m, truncateCell(r[col.key] ?? "-", col.max).length),
+      col.label.length,
+    );
     return Math.min(col.max, contentMax);
   });
   const renderLine = (vals) => vals.map((v, i) => v.padEnd(widths[i])).join(" | ");
-  const header = renderLine(TABLE_COLUMNS.map((c) => c.label));
+  const header = renderLine(cols.map((c) => c.label));
   const sep = widths.map((w) => "-".repeat(w)).join("-+-");
-  const body = rows.map((row) => renderLine(TABLE_COLUMNS.map((c, i) => truncateCell(row[c.key], widths[i]))));
+  const body = rows.map((row) => renderLine(cols.map((c, i) => truncateCell(row[c.key] ?? "-", widths[i]))));
   return [header, sep, ...body].join("\n");
 }
 
@@ -612,7 +681,16 @@ export async function runStatusCommand(opts, env = process.env, deps = {}) {
 
   const nonIde = runNonIdeSurfaceProbes(req, opts, deps, deps.cwd || process.cwd());
   const { lsOk, lsError } = buildLsStatusMeta(lsEnv, lsData);
-  const probes = { lsOk, lsError, lsData, ...nonIde };
+  const probes = {
+    lsOk,
+    lsError,
+    lsData,
+    ...nonIde,
+    rssWarnMiB: resolveEffectiveRssWarnMiB(opts, env),
+    herdrProcOpts: req.needsHerdr
+      ? { herdrBin: opts.herdrBin, spawnImpl: deps.spawnImpl, procReader: deps.procReader }
+      : null,
+  };
   const rows = workspaces.map((ws) => buildStatusRow({ ws, inboxMap, probes, platform }));
   const output = attachOptionalProbeSummaries(
     {
@@ -646,12 +724,20 @@ export async function runDispatchCommand(opts, env = process.env, deps = {}) {
   return executeSurfaceDispatch({ msgId, ws: resolved.ws, wsConfig: resolved.ws.config, env, deps }, opts);
 }
 
+export async function runRecycleCommand(opts, env = process.env, deps = {}) {
+  if (opts.invalidSurface) return buildInvalidSurfaceResult(opts.invalidSurface);
+  const resolved = resolveSingleDispatchWorkspace(opts, env, deps);
+  if (!resolved.ok) return failDispatch(resolved.reason, { workspace: opts.workspace });
+  return executeHerdrRecycle({ ws: resolved.ws, wsConfig: resolved.ws.config, env, deps }, opts);
+}
+
 export function printConvStatusHelp() {
   process.stdout.write(
     [
       "Usage:",
-      "  node scripts/conv-status.mjs [status] [--config <file>] [--all-workspaces] [--workspace <path|agent>] [--json]",
+      "  node scripts/conv-status.mjs [status] [--config <file>] [--all-workspaces] [--workspace <path|agent>] [--rss-warn-mib <N>] [--json]",
       "  node scripts/conv-status.mjs dispatch --workspace <path|agent> --message-id <ID> [--surface <surface>] [--dry-run]",
+      "  node scripts/conv-status.mjs recycle --workspace <path|agent> [--apply] [--min-rss-mib <N>] [--force-idle] [--resume-mode <continue|conversation|fresh>]",
       "",
       "Options:",
       "  --config <file>           Explicit agent-mail.json config path",
@@ -672,13 +758,18 @@ export function printConvStatusHelp() {
       "  --herdr-pane <paneId>     Explicit Herdr pane ID for cli-herdr dispatch",
       "  --herdr-stage             Stage prompt in Herdr pane without submitting (default)",
       "  --herdr-submit            Submit prompt via herdr agent prompt",
+      "  --rss-warn-mib <N>        RSS warning threshold in MiB for Herdr status rows (default: 2560)",
+      "  --min-rss-mib <N>         Minimum RSS in MiB required for recycle (default: 2560)",
+      "  --force-idle              Allow recycle regardless of RSS threshold (still refuses busy/dirty panes)",
+      "  --resume-mode <mode>      Restart mode for recycle: continue (-c, default), conversation, or fresh",
+      "  --apply                   Execute graceful idle-only recycle (default is safe preview)",
       "  --project-id <id>         Override target Antigravity projectId (ide-conversation)",
       "  --anchor-id <id>          Override target Antigravity anchor conversationId",
       "  --allow-from <a,b>        Override allowed sender list for dispatch gate",
       "  --require-tag <tag>       Override required tag (e.g. [GO]) for dispatch gate",
       "  --allow-default-project   Allow CreateConversation on default-cli-project",
-      "  --timeout-ms <ms>         Per-request timeout 200..15000 (default: 5000)",
-      "  --dry-run                 Preview dispatch payload/command without executing",
+      "  --timeout-ms <ms>         Per-request timeout 200..120000 (default: 5000)",
+      "  --dry-run                 Preview dispatch/recycle command without executing",
       "  --json                    Emit machine-readable JSON",
       "  -h, --help                Show this help",
       "",
@@ -691,6 +782,12 @@ function shouldPrintStatusTable(opts, result) {
   return opts.command === "status";
 }
 
+function executeSelectedConvCommand(opts) {
+  if (opts.command === "dispatch") return runDispatchCommand(opts, process.env);
+  if (opts.command === "recycle") return runRecycleCommand(opts, process.env);
+  return runStatusCommand(opts, process.env);
+}
+
 export async function runConvStatusCli(argv = process.argv.slice(2)) {
   attachStdoutEpipeHandler();
   const opts = parseConvStatusArgs(argv);
@@ -698,10 +795,7 @@ export async function runConvStatusCli(argv = process.argv.slice(2)) {
     printConvStatusHelp();
     return 0;
   }
-  const result =
-    opts.command === "dispatch"
-      ? await runDispatchCommand(opts, process.env)
-      : await runStatusCommand(opts, process.env);
+  const result = await executeSelectedConvCommand(opts);
 
   if (shouldPrintStatusTable(opts, result)) {
     const hasIdeRows = result.output.rows.some((r) => r.surface === "ide-conversation");

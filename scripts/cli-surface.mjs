@@ -10,8 +10,12 @@
  */
 
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { normalizeWorkspacePath, redactSecretsSingleLine, resolveGitWorktreeParent } from "./mail-lib.mjs";
 import { execSyncSafe } from "./watcher-state.mjs";
+
+export const DEFAULT_RSS_WARN_MIB = 2560; // 2.5 GiB
 
 const UUID_GLOBAL_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const CONV_LIST_ROW_RE =
@@ -432,4 +436,108 @@ export function extractHeadlessConversationId(stdout) {
     if (id) return id;
   }
   return "";
+}
+
+const AGY_PROC_NAME_RE = /^agy(?:\.exe)?$/i;
+
+function isAgyForegroundProcess(proc) {
+  if (!proc || typeof proc !== "object") return false;
+  if (AGY_PROC_NAME_RE.test(String(proc.name || "").trim())) return true;
+  const firstArg = Array.isArray(proc.argv) ? String(proc.argv[0] || "").trim() : "";
+  return Boolean(firstArg) && AGY_PROC_NAME_RE.test(path.basename(firstArg));
+}
+
+function parseProcStatusKiB(text, fieldName) {
+  const re = new RegExp(`^${fieldName}:\\s*(\\d+)\\s*kB`, "im");
+  const m = re.exec(text);
+  return m ? Math.round(Number.parseInt(m[1], 10) / 1024) : null;
+}
+
+function readLinuxStatusMem(pid) {
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+    return { rssMiB: parseProcStatusKiB(raw, "VmRSS"), swapMiB: parseProcStatusKiB(raw, "VmSwap") ?? 0 };
+  } catch {
+    return { rssMiB: null, swapMiB: null };
+  }
+}
+
+function readPsMetricsForPid(pid, spawnImpl) {
+  const res = execSyncSafe(spawnImpl, { bin: "ps", args: ["-o", "etimes=,rss=", "-p", String(pid)], timeout: 2_000 });
+  if (isSpawnFailure(res)) return { uptimeSec: null, rssMiB: null };
+  const parts = String(res.stdout || "")
+    .trim()
+    .split(/\s+/);
+  const uptimeSec = parseNonNegativeIntOrNull(parts[0]);
+  const rssKiB = parseNonNegativeIntOrNull(parts[1]);
+  return { uptimeSec, rssMiB: rssKiB !== null ? Math.round(rssKiB / 1024) : null };
+}
+
+export function readProcessMetrics(pid, opts = {}) {
+  const numPid = parsePositiveIntOrNull(pid);
+  const platform = opts.platform ?? process.platform;
+  if (!numPid || platform === "win32") return { rssMiB: null, swapMiB: null, uptimeSec: null };
+  const psRes = readPsMetricsForPid(numPid, opts.spawnImpl ?? spawnSync);
+  const linuxMem = platform === "linux" ? readLinuxStatusMem(numPid) : { rssMiB: null, swapMiB: null };
+  return {
+    rssMiB: linuxMem.rssMiB ?? psRes.rssMiB,
+    swapMiB: linuxMem.swapMiB,
+    uptimeSec: psRes.uptimeSec,
+  };
+}
+
+function buildAgyProcessMetrics(agy, opts) {
+  if (!agy) return { rssMiB: null, swapMiB: null, uptimeSec: null };
+  const pid = parsePositiveIntOrNull(agy.pid);
+  if (!pid) return { rssMiB: null, swapMiB: null, uptimeSec: null };
+  if (typeof opts.procReader === "function") {
+    return opts.procReader(pid) || { rssMiB: null, swapMiB: null, uptimeSec: null };
+  }
+  return readProcessMetrics(pid, { platform: opts.platform, spawnImpl: opts.spawnImpl });
+}
+
+function extractAgyProcessInfo(stdout) {
+  const info = parseJsonSafe(stdout)?.result?.process_info;
+  if (!info || typeof info !== "object") return null;
+  const procs = Array.isArray(info.foreground_processes) ? info.foreground_processes : [];
+  return { info, agy: procs.find(isAgyForegroundProcess) || null };
+}
+
+function buildPaneProcessResult(parsed, opts) {
+  const mem = buildAgyProcessMetrics(parsed.agy, opts);
+  return {
+    ok: true,
+    agyFound: Boolean(parsed.agy),
+    pid: parsePositiveIntOrNull(parsed.agy?.pid),
+    argv: Array.isArray(parsed.agy?.argv) ? parsed.agy.argv : [],
+    cmdline: String(parsed.agy?.cmdline || "").trim(),
+    shellPid: parsePositiveIntOrNull(parsed.info.shell_pid),
+    rssMiB: mem.rssMiB ?? null,
+    swapMiB: mem.swapMiB ?? null,
+    uptimeSec: mem.uptimeSec ?? null,
+  };
+}
+
+export function probeHerdrPaneProcessInfo(opts = {}) {
+  const paneId = String(opts.paneId || "").trim();
+  if (!paneId) return { ok: false, agyFound: false };
+  const res = execSyncSafe(opts.spawnImpl ?? spawnSync, {
+    bin: opts.herdrBin || "herdr",
+    args: buildHerdrSessionArgs(opts.herdrSession || "", ["pane", "process-info", "--pane", paneId]),
+    cwd: opts.cwd || process.cwd(),
+    timeout: 4_000,
+  });
+  if (isSpawnFailure(res)) return { ok: false, agyFound: false };
+  const parsed = extractAgyProcessInfo(res.stdout);
+  return parsed ? buildPaneProcessResult(parsed, opts) : { ok: false, agyFound: false };
+}
+
+function isValidRssMiB(val) {
+  return typeof val === "number" && Number.isFinite(val) && val >= 0;
+}
+
+export function formatRssCell(rssMiB, warnMiB = DEFAULT_RSS_WARN_MIB) {
+  if (!isValidRssMiB(rssMiB)) return "-";
+  const base = rssMiB >= 1024 ? `${(rssMiB / 1024).toFixed(1)}G` : `${Math.round(rssMiB)}M`;
+  return warnMiB > 0 && rssMiB >= warnMiB ? `${base}!` : base;
 }

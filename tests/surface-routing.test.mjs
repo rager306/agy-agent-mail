@@ -16,6 +16,7 @@ import {
   formatStatusTable,
   parseConvStatusArgs,
   runDispatchCommand,
+  runRecycleCommand,
   runStatusCommand,
 } from "../scripts/conv-status.mjs";
 import { loadAgentMailConfig } from "../scripts/mail-lib.mjs";
@@ -729,4 +730,150 @@ test("autonomousExecuteFrom isolates repo config and emits AUTONOMOUS GO only fo
   assert.equal(peerRes.output.autonomous, undefined);
   const peerPrompt = calls.find((c) => c.args[2] === "agent" && c.args[3] === "prompt").args[5];
   assert.equal(peerPrompt.includes("[Agent Mail AUTONOMOUS GO]"), false);
+});
+
+const CLEAN_PANE_SCREEN = [
+  "Task complete.",
+  "──────────────────────────────",
+  "> Type a message",
+  "──────────────────────────────",
+].join("\n");
+
+const BUSY_OVERLAY_SCREEN = [
+  "──────────────────────────────",
+  ">",
+  "──────────────────────────────",
+  "Allow once  Allow always  esc to cancel",
+].join("\n");
+
+const RECYCLE_HERDR_HANDLERS = {
+  "agent:list": (sess, _rest, state) =>
+    okSpawn(JSON.stringify({ result: { agents: state.bySession.get(sess) || [] } })),
+  "pane:list": () => okSpawn(JSON.stringify({ result: { panes: [] } })),
+  "agent:read": (_sess, _rest, state) => okSpawn(state.screenText),
+  "pane:process-info": (_sess, _rest, state) => {
+    const procs = state.agyRunning ? [{ name: "agy", pid: state.pid, argv: ["agy", "-c"], cmdline: "agy -c" }] : [];
+    return okSpawn(
+      JSON.stringify({ result: { process_info: { pane_id: "w1:p1", shell_pid: 500, foreground_processes: procs } } }),
+    );
+  },
+  "agent:prompt": (_sess, rest, state) => {
+    if (rest[3] === "/exit") state.agyRunning = false;
+    return okSpawn('{"ok":true}');
+  },
+  "agent:start": (_sess, _rest, state) => {
+    state.agyRunning = true;
+    state.pid = state.nextPid;
+    return okSpawn('{"ok":true}');
+  },
+};
+
+function makeRecycleHerdrSpawn(state) {
+  const calls = [];
+  const spawnImpl = (bin, args) => {
+    calls.push({ bin, args });
+    if (bin !== "herdr") return okSpawn("");
+    if (`${args[0]}:${args[1]}` === "session:list") return okSpawn(SAMPLE_HERDR_SESSIONS);
+    const { sess, rest } = extractHerdrSessionCall(args);
+    const handler = RECYCLE_HERDR_HANDLERS[`${rest[0]}:${rest[1]}`];
+    return handler ? handler(sess, rest, state) : okSpawn('{"ok":true}');
+  };
+  return { calls, spawnImpl };
+}
+
+test("conv-status exposes Herdr RSS/swap diagnostics and recycle enforces idle-only safety gates", async (t) => {
+  const homeDir = makeTempDir("agy-herdr-recycle-");
+  const repoAlpha = path.join(homeDir, "repo-alpha");
+  const repoBeta = path.join(homeDir, "repo-beta");
+  fs.mkdirSync(repoAlpha, { recursive: true });
+  fs.mkdirSync(repoBeta, { recursive: true });
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+
+  const mailSrv = await startMailMockServer(
+    new Map([
+      ["alpha", []],
+      ["beta", []],
+    ]),
+  );
+  t.after(() => mailSrv.close());
+
+  writeGlobalMailConfig(homeDir, mailSrv.url, {
+    [repoAlpha]: { agent: "alpha", surface: "cli-herdr", herdrSession: "alpha-sess" },
+    [repoBeta]: { agent: "beta", surface: "cli-herdr", herdrSession: "beta-sess" },
+  });
+
+  const state = {
+    bySession: new Map([
+      ["alpha-sess", [makeNamedHerdrAgent(repoAlpha, "idle", "conv-alpha-1")]],
+      ["beta-sess", [makeNamedHerdrAgent(repoBeta, "working", "conv-beta-2")]],
+    ]),
+    screenText: CLEAN_PANE_SCREEN,
+    agyRunning: true,
+    pid: 4001,
+    nextPid: 5002,
+  };
+  const mock = makeRecycleHerdrSpawn(state);
+  const procReader = (pid) =>
+    pid === 4001 ? { rssMiB: 4100, swapMiB: 512, uptimeSec: 216_000 } : { rssMiB: 320, swapMiB: 0, uptimeSec: 5 };
+  const env = makeIsolatedEnv(homeDir);
+  const deps = { homeDir, spawnImpl: mock.spawnImpl, procReader, sleepImpl: () => {} };
+
+  // 1. status surfaces RSS/swap + rss_warn and renders rss column
+  const stRes = await runStatusCommand(parseConvStatusArgs(["--all-workspaces", "--json"]), env, deps);
+  const alphaRow = stRes.output.rows.find((r) => r.agent === "alpha");
+  assert.equal(alphaRow.rss_mib, 4100);
+  assert.equal(alphaRow.swap_mib, 512);
+  assert.equal(alphaRow.rss_warn, true);
+  assert.equal(alphaRow.rss, "4.0G!");
+  assert.equal(formatStatusTable(stRes.output.rows).includes("4.0G!"), true);
+
+  // 2. recycle strictly refuses HERDR_WORKING pane
+  const busyRes = await runRecycleCommand(
+    parseConvStatusArgs(["recycle", "--workspace", "beta", "--apply"]),
+    env,
+    deps,
+  );
+  assert.equal(busyRes.exitCode, 1);
+  assert.equal(busyRes.output.reason, "refused_pane_busy");
+
+  // 3. recycle refuses dirty overlay/draft screen even on idle pane
+  state.screenText = BUSY_OVERLAY_SCREEN;
+  const dirtyRes = await runRecycleCommand(
+    parseConvStatusArgs(["recycle", "--workspace", "alpha", "--apply"]),
+    env,
+    deps,
+  );
+  assert.equal(dirtyRes.exitCode, 1);
+  assert.equal(dirtyRes.output.reason, "refused_pane_not_clean");
+
+  // 4. recycle skips cleanly when below --min-rss-mib threshold
+  state.screenText = CLEAN_PANE_SCREEN;
+  const skipRes = await runRecycleCommand(
+    parseConvStatusArgs(["recycle", "--workspace", "alpha", "--min-rss-mib", "5120", "--apply"]),
+    env,
+    deps,
+  );
+  assert.equal(skipRes.exitCode, 0);
+  assert.equal(skipRes.output.event, "agent_mail_conv_recycle_skipped");
+  assert.equal(skipRes.output.reason, "below_threshold");
+
+  // 5. recycle previews by default without --apply
+  const prevRes = await runRecycleCommand(parseConvStatusArgs(["recycle", "--workspace", "alpha"]), env, deps);
+  assert.equal(prevRes.exitCode, 0);
+  assert.equal(prevRes.output.event, "agent_mail_conv_recycle_preview");
+  assert.equal(state.pid, 4001);
+
+  // 6. recycle --apply gracefully sends /exit, waits, starts agy -c, and reports before/after RSS
+  const applyRes = await runRecycleCommand(
+    parseConvStatusArgs(["recycle", "--workspace", "alpha", "--apply"]),
+    env,
+    deps,
+  );
+  assert.equal(applyRes.exitCode, 0);
+  assert.equal(applyRes.output.event, "agent_mail_conv_recycled");
+  assert.equal(applyRes.output.before.pid, 4001);
+  assert.equal(applyRes.output.before.rssMiB, 4100);
+  assert.equal(applyRes.output.after.pid, 5002);
+  assert.equal(applyRes.output.after.rssMiB, 320);
+  assert.deepEqual(applyRes.output.restartArgs, ["-c"]);
 });

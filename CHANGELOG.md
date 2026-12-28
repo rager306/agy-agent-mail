@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.5
+
+- **Herdr worker RSS/swap visibility & safe idle-only recycle (`scripts/cli-surface.mjs`, `scripts/conv-recycle.mjs`, `scripts/conv-status.mjs`):**
+  - Added `probeHerdrPaneProcessInfo`, `readProcessMetrics`, and `formatRssCell` in `scripts/cli-surface.mjs` (`herdr [--session <name>] pane process-info --pane <paneId>` + Linux `/proc/<pid>/status` + `ps`) so `conv-status.mjs status` surfaces `pid`, `rss_mib`, `swap_mib`, `uptime_s`, `rss_warn` (`--rss-warn-mib`, default `2560` MiB / `2.5 GiB`, env `AGY_AGENT_MAIL_RSS_WARN_MIB`), and an `rss` table column (marking high-RSS workers with `!`).
+  - Added opt-in, idle-only `conv-status.mjs recycle --workspace <path|agent> [--apply] [--min-rss-mib <N>] [--force-idle] [--resume-mode <continue|conversation|fresh>]`: defaults to safe preview, strictly refuses `HERDR_WORKING`/`HERDR_BLOCKED` panes or panes with open overlays/running banners/unsent drafts, gracefully sends `/exit` (never `kill -9`), waits for exit, restarts `agy` via `herdr agent start --kind agy ... -- -c`, and reports `before`/`after` RSS.
+
 ## 1.6.4
 
 - **Pre-authorized autonomous `[GO]` execution prompts (`scripts/mail-config.mjs`, `scripts/watcher-args.mjs`, `scripts/watcher-modes.mjs`, `skills/agent-mail/SKILL.md`):**

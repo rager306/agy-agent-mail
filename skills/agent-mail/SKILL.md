@@ -112,9 +112,12 @@ Separate roles cleanly: **Agent Mail = durable cross-repo contracts & ACK audit*
   ```
 - **Coordinator CLI (`scripts/conv-status.mjs`):**
   ```bash
-  # Cross-workspace surface + runState + non-consuming Agent Mail table
+  # Cross-workspace surface + runState + Herdr RSS + non-consuming Agent Mail table
   node scripts/conv-status.mjs --all-workspaces
 
   # Surface-aware manual dispatch for one gated [GO] message
   node scripts/conv-status.mjs dispatch --workspace worker-a --message-id 100 --dry-run
+
+  # Safe idle-only recycle for a high-RSS Herdr worker (preview by default; pass --apply to execute)
+  node scripts/conv-status.mjs recycle --workspace worker-a --min-rss-mib 2560
   ```
