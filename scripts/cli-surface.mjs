@@ -25,6 +25,19 @@ const WIN_CMD_SHIM_RE = /\.(?:cmd|bat)$/i;
 const SAFE_HERDR_SESSION_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 
 const HERDR_BUSY_STATUSES = new Set(["working", "blocked"]);
+const OMP_AGENT_KINDS = new Set(["omp", "pi"]);
+const OMP_TITLE_SPINNER_RE = /^(?:π\s+[\u2801-\u28ff]|[\u2801-\u28ff]\s+π)(?:\s|$)/u;
+const OMP_COMPOSER_SPINNER_RE = /^╭─+\s*[\u2801-\u28ff]\s+\d+[smhd]/u;
+const OMP_ACTIVE_JOB_BORDER_RE = /^╭─+.*⚙\s*[1-9]\d*(?:\s|<)/u;
+const OMP_EXEC_CARD_ACTIVE_RE = /^╰─+\s*⏱\s*[\d.]+[smh]\s*·\s*execute\s*·\s*⏳/u;
+const OMP_WAITING_JOBS_RE = /^\s*ⓘ\s+waiting on [1-9]\d*\s+jobs?\b/i;
+const OMP_INTERRUPT_STATUS_RE = /^\s*⎋\s+\S/u;
+const OMP_SCREEN_BUSY_RULES = [
+  ["omp_composer_spinner", OMP_COMPOSER_SPINNER_RE],
+  ["omp_active_job", OMP_ACTIVE_JOB_BORDER_RE],
+  ["omp_active_exec", OMP_EXEC_CARD_ACTIVE_RE],
+  ["omp_waiting_jobs", OMP_WAITING_JOBS_RE],
+];
 const HERDR_STATUS_LABELS = {
   working: "HERDR_WORKING",
   blocked: "HERDR_BLOCKED",
@@ -370,8 +383,82 @@ function buildTargetDirs(workspaceDir, platform) {
   ].filter(Boolean);
 }
 
+function normalizeLower(raw) {
+  return String(raw || "")
+    .trim()
+    .toLowerCase();
+}
+
+export function isOmpHerdrAgent(agentKind) {
+  return OMP_AGENT_KINDS.has(normalizeLower(agentKind));
+}
+
+function readPaneTitle(pane) {
+  return String(pane?.terminal_title_stripped || pane?.terminal_title || "").trim();
+}
+
+export function hasOmpBusyTitle(pane) {
+  if (!isOmpHerdrAgent(pane?.agent)) return false;
+  return OMP_TITLE_SPINNER_RE.test(readPaneTitle(pane));
+}
+
+export function resolveHerdrAgentStatus(pane) {
+  const raw = normalizeLower(pane?.agent_status);
+  if (HERDR_BUSY_STATUSES.has(raw)) return raw;
+  return hasOmpBusyTitle(pane) ? "working" : raw;
+}
+
+function findLastComposerStart(tailLines) {
+  return tailLines.findLastIndex((ln) => ln.startsWith("╭─"));
+}
+
+function hasInterruptAboveOmpComposer(tailLines) {
+  const topIdx = findLastComposerStart(tailLines);
+  if (topIdx <= 0) return false;
+  const start = Math.max(0, topIdx - 3);
+  return tailLines.slice(start, topIdx).some((ln) => OMP_INTERRUPT_STATUS_RE.test(ln));
+}
+
+function extractScreenTail(screenText) {
+  return String(screenText || "")
+    .split(/\r?\n/)
+    .map((ln) => ln.trim())
+    .filter(Boolean)
+    .slice(-12);
+}
+
+function matchBusyScreenRule(tail) {
+  const hit = OMP_SCREEN_BUSY_RULES.find(([, re]) => tail.some((ln) => re.test(ln)));
+  return hit ? hit[0] : "";
+}
+
+export function hasOmpBusyScreen(screenText) {
+  const tail = extractScreenTail(screenText);
+  const signal = matchBusyScreenRule(tail);
+  if (signal) return { busy: true, signal };
+  if (hasInterruptAboveOmpComposer(tail)) return { busy: true, signal: "omp_interrupt_status" };
+  return { busy: false, signal: "" };
+}
+
+function buildPaneDetectionReadArgs(herdrSession, paneId) {
+  return buildHerdrSessionArgs(herdrSession, ["pane", "read", "--source", "detection", "--lines", "12", paneId]);
+}
+
+export function probeOmpPaneScreenBusy(opts = {}) {
+  const paneId = String(opts.paneId || "").trim();
+  if (!paneId) return { ok: false, busy: false, signal: "" };
+  const res = execSyncSafe(opts.spawnImpl ?? spawnSync, {
+    bin: opts.herdrBin || "herdr",
+    args: buildPaneDetectionReadArgs(opts.herdrSession || "", paneId),
+    cwd: opts.cwd || process.cwd(),
+    timeout: 3_000,
+  });
+  if (isSpawnFailure(res)) return { ok: false, busy: false, signal: "" };
+  return { ok: true, ...hasOmpBusyScreen(res.stdout) };
+}
+
 function scoreHerdrPanePriority(pane) {
-  const st = String(pane.agent_status || "").toLowerCase();
+  const st = resolveHerdrAgentStatus(pane);
   return (HERDR_BUSY_STATUSES.has(st) ? 4 : 0) + (st ? 2 : 0) + (pane.focused ? 1 : 0);
 }
 
@@ -392,12 +479,15 @@ export function formatHerdrRunState(agentStatus) {
 }
 
 function buildMatchedHerdrRecord(pane) {
-  const agentStatus = String(pane.agent_status || "").toLowerCase();
+  const agentStatus = resolveHerdrAgentStatus(pane);
   return {
     available: true,
     pane,
     paneId: pane.pane_id,
     herdrSession: String(pane.herdr_session || "").trim(),
+    agentKind: String(pane.agent || "")
+      .trim()
+      .toLowerCase(),
     agentStatus,
     busy: HERDR_BUSY_STATUSES.has(agentStatus),
     conversationId: String(pane.agent_session?.value || "").trim(),
@@ -439,12 +529,56 @@ export function extractHeadlessConversationId(stdout) {
 }
 
 const AGY_PROC_NAME_RE = /^agy(?:\.exe)?$/i;
+const OMP_PROC_NAME_RE = /^(?:omp|oh-my-pi)(?:\.exe)?$/i;
+const PI_PROC_NAME_RE = /^pi(?:\.exe)?$/i;
+const JS_RUNTIME_PROC_RE = /^(?:bun|node)(?:\.exe)?$/i;
+const OMP_CMDLINE_MARKER_RE = /(?:^|[\s/\\])(?:omp|oh-my-pi)(?:\.(?:m?js|cjs|ts|exe))?(?:$|[\s])/i;
 
-function isAgyForegroundProcess(proc) {
-  if (!proc || typeof proc !== "object") return false;
-  if (AGY_PROC_NAME_RE.test(String(proc.name || "").trim())) return true;
+function readFirstArgBasename(proc) {
   const firstArg = Array.isArray(proc.argv) ? String(proc.argv[0] || "").trim() : "";
-  return Boolean(firstArg) && AGY_PROC_NAME_RE.test(path.basename(firstArg));
+  return firstArg ? path.basename(firstArg) : "";
+}
+
+function matchesProcName(proc, re) {
+  if (re.test(String(proc.name || "").trim())) return true;
+  return re.test(readFirstArgBasename(proc));
+}
+
+function readProcCommandLine(proc) {
+  const cmdline = String(proc.cmdline || "").trim();
+  if (cmdline) return cmdline;
+  return Array.isArray(proc.argv) ? proc.argv.join(" ") : "";
+}
+
+function isJsRuntimeRunningOmp(proc) {
+  if (!matchesProcName(proc, JS_RUNTIME_PROC_RE)) return false;
+  return OMP_CMDLINE_MARKER_RE.test(readProcCommandLine(proc));
+}
+
+function isOmpForegroundProc(proc, expectedKind) {
+  if (matchesProcName(proc, OMP_PROC_NAME_RE)) return true;
+  if (isJsRuntimeRunningOmp(proc)) return true;
+  return isOmpHerdrAgent(expectedKind) && matchesProcName(proc, PI_PROC_NAME_RE);
+}
+
+function classifyHerdrAgentProcess(proc, expectedKind = "") {
+  if (!proc || typeof proc !== "object") return "";
+  if (matchesProcName(proc, AGY_PROC_NAME_RE)) return "agy";
+  return isOmpForegroundProc(proc, expectedKind) ? "omp" : "";
+}
+
+function normalizePreferredKind(preferredKind) {
+  return isOmpHerdrAgent(preferredKind) ? "omp" : normalizeLower(preferredKind);
+}
+
+function pickHerdrAgentProcess(procs, preferredKind = "") {
+  const targetKind = normalizePreferredKind(preferredKind);
+  const candidates = procs
+    .map((proc) => ({ proc, kind: classifyHerdrAgentProcess(proc, targetKind) }))
+    .filter((entry) => Boolean(entry.kind));
+  if (candidates.length === 0) return null;
+  const preferred = targetKind ? candidates.find((c) => c.kind === targetKind) : null;
+  return preferred || candidates[0];
 }
 
 function parseProcStatusKiB(text, fieldName) {
@@ -486,9 +620,9 @@ export function readProcessMetrics(pid, opts = {}) {
   };
 }
 
-function buildAgyProcessMetrics(agy, opts) {
-  if (!agy) return { rssMiB: null, swapMiB: null, uptimeSec: null };
-  const pid = parsePositiveIntOrNull(agy.pid);
+function buildAgentProcessMetrics(proc, opts) {
+  if (!proc) return { rssMiB: null, swapMiB: null, uptimeSec: null };
+  const pid = parsePositiveIntOrNull(proc.pid);
   if (!pid) return { rssMiB: null, swapMiB: null, uptimeSec: null };
   if (typeof opts.procReader === "function") {
     return opts.procReader(pid) || { rssMiB: null, swapMiB: null, uptimeSec: null };
@@ -496,21 +630,36 @@ function buildAgyProcessMetrics(agy, opts) {
   return readProcessMetrics(pid, { platform: opts.platform, spawnImpl: opts.spawnImpl });
 }
 
-function extractAgyProcessInfo(stdout) {
-  const info = parseJsonSafe(stdout)?.result?.process_info;
-  if (!info || typeof info !== "object") return null;
+function parseRawProcessInfo(stdout) {
+  const parsed = parseJsonSafe(stdout);
+  const info = parsed && typeof parsed === "object" ? parsed.result?.process_info : null;
+  return info && typeof info === "object" ? info : null;
+}
+
+function extractAgentProcessInfo(stdout, preferredKind = "") {
+  const info = parseRawProcessInfo(stdout);
+  if (!info) return null;
   const procs = Array.isArray(info.foreground_processes) ? info.foreground_processes : [];
-  return { info, agy: procs.find(isAgyForegroundProcess) || null };
+  const matched = pickHerdrAgentProcess(procs, preferredKind);
+  return { info, proc: matched ? matched.proc : null, kind: matched ? matched.kind : "" };
+}
+
+function readProcArgv(proc) {
+  return Array.isArray(proc?.argv) ? proc.argv : [];
 }
 
 function buildPaneProcessResult(parsed, opts) {
-  const mem = buildAgyProcessMetrics(parsed.agy, opts);
+  const mem = buildAgentProcessMetrics(parsed.proc, opts);
+  const found = Boolean(parsed.proc);
   return {
     ok: true,
-    agyFound: Boolean(parsed.agy),
-    pid: parsePositiveIntOrNull(parsed.agy?.pid),
-    argv: Array.isArray(parsed.agy?.argv) ? parsed.agy.argv : [],
-    cmdline: String(parsed.agy?.cmdline || "").trim(),
+    agentFound: found,
+    agentKind: parsed.kind,
+    agyFound: parsed.kind === "agy",
+    ompFound: parsed.kind === "omp",
+    pid: parsePositiveIntOrNull(parsed.proc?.pid),
+    argv: readProcArgv(parsed.proc),
+    cmdline: String(parsed.proc?.cmdline || "").trim(),
     shellPid: parsePositiveIntOrNull(parsed.info.shell_pid),
     rssMiB: mem.rssMiB ?? null,
     swapMiB: mem.swapMiB ?? null,
@@ -518,18 +667,20 @@ function buildPaneProcessResult(parsed, opts) {
   };
 }
 
+const FAILED_PANE_PROC = { ok: false, agentFound: false, agentKind: "", agyFound: false, ompFound: false };
+
 export function probeHerdrPaneProcessInfo(opts = {}) {
   const paneId = String(opts.paneId || "").trim();
-  if (!paneId) return { ok: false, agyFound: false };
+  if (!paneId) return { ...FAILED_PANE_PROC };
   const res = execSyncSafe(opts.spawnImpl ?? spawnSync, {
     bin: opts.herdrBin || "herdr",
     args: buildHerdrSessionArgs(opts.herdrSession || "", ["pane", "process-info", "--pane", paneId]),
     cwd: opts.cwd || process.cwd(),
     timeout: 4_000,
   });
-  if (isSpawnFailure(res)) return { ok: false, agyFound: false };
-  const parsed = extractAgyProcessInfo(res.stdout);
-  return parsed ? buildPaneProcessResult(parsed, opts) : { ok: false, agyFound: false };
+  if (isSpawnFailure(res)) return { ...FAILED_PANE_PROC };
+  const parsed = extractAgentProcessInfo(res.stdout, opts.agentKind || "");
+  return parsed ? buildPaneProcessResult(parsed, opts) : { ...FAILED_PANE_PROC };
 }
 
 function isValidRssMiB(val) {

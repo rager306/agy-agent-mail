@@ -9,8 +9,11 @@ import path from "node:path";
 import {
   buildHerdrSessionArgs,
   extractHeadlessConversationId,
+  isOmpHerdrAgent,
   isUnsupportedWinCmdShim,
   probeHerdrSnapshot,
+  probeOmpPaneScreenBusy,
+  resolveHerdrAgentStatus,
 } from "./cli-surface.mjs";
 import { evaluateWatcherTriage, resolveWatcherDecisionEnabled } from "./mail-decision.mjs";
 import {
@@ -75,14 +78,33 @@ function matchPanesByWorkspace(allPanes, cwd, platform) {
   return exact.length > 0 ? exact : nested;
 }
 
-function selectIdleOrReportReason(matched, fallbackSession = "") {
-  const idle = matched.filter((p) => HERDR_IDLE_STATUSES.has(String(p.agent_status || "").toLowerCase()));
-  if (idle.length > 0) {
-    idle.sort((a, b) => Number(Boolean(b.focused)) - Number(Boolean(a.focused)));
-    const pane = idle[0];
+function isOmpScreenBusyForCandidate(pane, probeCtx) {
+  if (!isOmpHerdrAgent(pane?.agent)) return false;
+  const check = probeOmpPaneScreenBusy({
+    herdrBin: probeCtx.herdrBin,
+    herdrSession: String(pane.herdr_session || probeCtx.herdrSession || "").trim(),
+    paneId: pane.pane_id,
+    cwd: probeCtx.cwd,
+    spawnImpl: probeCtx.spawnImpl,
+  });
+  return check.busy === true;
+}
+
+function selectIdleOrReportReason(matched, probeCtx) {
+  const fallbackSession = probeCtx?.herdrSession || "";
+  const idle = matched
+    .filter((p) => HERDR_IDLE_STATUSES.has(resolveHerdrAgentStatus(p)))
+    .sort((a, b) => Number(Boolean(b.focused)) - Number(Boolean(a.focused)));
+
+  let ompScreenBusy = false;
+  for (const pane of idle) {
+    if (isOmpScreenBusyForCandidate(pane, probeCtx)) {
+      ompScreenBusy = true;
+      continue;
+    }
     return { ok: true, pane, herdrSession: String(pane.herdr_session || fallbackSession || "").trim() };
   }
-  const busy = matched.some((p) => HERDR_BUSY_STATUSES.has(String(p.agent_status || "").toLowerCase()));
+  const busy = ompScreenBusy || matched.some((p) => HERDR_BUSY_STATUSES.has(resolveHerdrAgentStatus(p)));
   return {
     ok: false,
     reason: busy ? "pane_busy" : "no_idle_agent_pane",
@@ -99,7 +121,7 @@ export function findHerdrTargetPane({ herdrBin, herdrSession, herdrPane, cwd, pl
     ? snapshot.panes.filter((p) => p.pane_id === herdrPane)
     : matchPanesByWorkspace(snapshot.panes, cwd, platform);
   if (matched.length === 0) return { ok: false, reason: "no_matching_pane" };
-  return selectIdleOrReportReason(matched, herdrSession);
+  return selectIdleOrReportReason(matched, { herdrBin, herdrSession, cwd, spawnImpl });
 }
 
 function sendHerdrToastSafe({ herdrBin, herdrSession, cwd, title, body, spawnImpl }) {

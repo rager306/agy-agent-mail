@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.6
+
+- **`oh-my-pi` (`omp`) Herdr busy-detection, RSS telemetry, and recycle support (`scripts/cli-surface.mjs`, `scripts/watcher-modes.mjs`, `scripts/conv-status.mjs`, `scripts/conv-recycle.mjs`):**
+  - Added `hasOmpBusyTitle`, `hasOmpBusyScreen`, `probeOmpPaneScreenBusy`, and `resolveHerdrAgentStatus` so `omp` / `pi` Herdr panes whose `herdr` `agent_status` still reports `"idle"` while executing are accurately classified as `HERDR_WORKING` (`pane_busy` / `deferred_busy` / `refused_pane_busy`) via their active Braille spinner title (`π ⠸ ...`) or fallback `herdr pane read --source detection` signals (`╭── <spinner> <elapsed>`, `⚙ N <`, `⏳`, `ⓘ waiting on N job`, `⎋ ...` above composer), without false-blocking truly idle `omp` panes.
+  - Extended `probeHerdrPaneProcessInfo` beyond `agy` to match `omp` / `oh-my-pi` (and `bun`/`node` running `omp`/`oh-my-pi`) foreground processes, exposing live `rss_mib`, `swap_mib`, `uptime_s`, `pid`, `agent_kind`, and `rss` column values in `conv-status.mjs` for both `agy` and `omp` Herdr workers.
+  - Updated `conv-recycle.mjs` (`isHerdrPaneScreenClean`, `buildRecycleRestartArgs`, `buildRecycleCommands`) to validate rounded `omp` composer boxes (`╭─` .. `╰─`), refuse busy spinners/drafts, and gracefully recycle idle `omp` workers via `/exit` + `herdr agent start --kind omp ... -- -c` (or `--resume <id>`).
+
 ## 1.6.5
 
 - **Herdr worker RSS/swap visibility & safe idle-only recycle (`scripts/cli-surface.mjs`, `scripts/conv-recycle.mjs`, `scripts/conv-status.mjs`):**

@@ -1,18 +1,20 @@
 /**
- * Safe, opt-in, idle-only Herdr `agy` CLI worker recycle helper for `conv-status.mjs`.
+ * Safe, opt-in, idle-only Herdr (`agy` / `omp`) CLI worker recycle helper for `conv-status.mjs`.
  *
  * Enforces strict fail-closed safety gates:
  * - Only targets `cli-herdr` workspaces (never touches `remote-mail` or non-Herdr surfaces).
- * - Refuses to recycle `HERDR_WORKING`, `HERDR_BLOCKED`, or unknown pane statuses.
+ * - Refuses to recycle `HERDR_WORKING`, `HERDR_BLOCKED`, active `omp` spinners, or unknown pane statuses.
  * - Refuses to recycle when approval overlays, active running indicators, or unsent drafts appear.
  * - Previews by default; mutates only when `--apply` is explicitly passed without `--dry-run`.
- * - Gracefully exits `agy` via `/exit` (never `kill -9`) and restarts via `herdr agent start`.
+ * - Gracefully exits `agy`/`omp` via `/exit` (never `kill -9`) and restarts via `herdr agent start`.
  */
 
 import { spawnSync } from "node:child_process";
 import {
   buildHerdrSessionArgs,
   DEFAULT_RSS_WARN_MIB,
+  hasOmpBusyScreen,
+  isOmpHerdrAgent,
   isUnsupportedWinCmdShim,
   matchHerdrWorkspacePane,
   probeHerdrPaneProcessInfo,
@@ -105,22 +107,65 @@ function checkPromptBodyEmpty(body) {
   return checkPromptLineEmpty(body[0]);
 }
 
-export function isHerdrPaneScreenClean(screenText) {
+function findLastPrefixedLine(lines, prefix) {
+  return lines.findLastIndex((ln) => ln.trim().startsWith(prefix));
+}
+
+function findOmpComposerBounds(lines) {
+  const bottomIdx = findLastPrefixedLine(lines, "╰─");
+  if (bottomIdx < 1) return null;
+  const topIdx = findLastPrefixedLine(lines.slice(0, bottomIdx), "╭─");
+  return topIdx >= 0 ? { topIdx, bottomIdx } : null;
+}
+
+function stripOmpBoxFrame(line) {
+  return line.trim().replace(/^│\s*/, "").replace(/\s*│$/, "").trim();
+}
+
+function extractOmpBoxBody(lines, bounds) {
+  return lines
+    .slice(bounds.topIdx + 1, bounds.bottomIdx)
+    .map(stripOmpBoxFrame)
+    .filter(Boolean);
+}
+
+function hasOmpBottomDraft(line) {
+  return line.replace(/[╰╯─\s]/gu, "").length > 0;
+}
+
+function isOmpPaneScreenClean(lines, screenText) {
+  const busy = hasOmpBusyScreen(screenText);
+  if (busy.busy) return { clean: false, detail: busy.signal };
+
+  const bounds = findOmpComposerBounds(lines);
+  if (!bounds) return { clean: false, detail: "omp_prompt_box_not_found" };
+  if (hasOmpBottomDraft(lines[bounds.bottomIdx])) return { clean: false, detail: "user_draft" };
+
+  const body = extractOmpBoxBody(lines, bounds);
+  return body.length === 0 ? { clean: true, detail: "omp_empty_prompt" } : checkPromptBodyEmpty(body);
+}
+
+export function isHerdrPaneScreenClean(screenText, agentKind = "agy") {
   const lines = String(screenText ?? "")
     .split(/\r?\n/)
     .map((ln) => ln.replace(/\s+$/, ""));
   const marker = findActiveScreenMarker(lines);
   if (marker) return { clean: false, detail: `active_marker(${marker})` };
+  if (isOmpHerdrAgent(agentKind)) return isOmpPaneScreenClean(lines, screenText);
   const rules = collectRuleIndices(lines);
   return rules.length < 2
     ? { clean: false, detail: "prompt_box_not_found" }
     : checkPromptBodyEmpty(extractPromptBody(lines, rules));
 }
 
-export function buildRecycleRestartArgs(resumeMode, conversationId) {
+function buildConversationResumeArg(conversationId, agentKind) {
+  return isOmpHerdrAgent(agentKind) ? ["--resume", conversationId] : ["--conversation", conversationId];
+}
+
+export function buildRecycleRestartArgs(resumeMode, conversationId, agentKind = "agy") {
   const mode = VALID_RESUME_MODES.has(resumeMode) ? resumeMode : "continue";
   if (mode === "fresh") return [];
-  if (mode === "conversation" && conversationId) return ["--conversation", conversationId];
+  if (mode === "conversation" && conversationId) return buildConversationResumeArg(conversationId, agentKind);
   return ["-c"];
 }
 
@@ -139,6 +184,7 @@ function summarizeProcState(proc, match) {
   return {
     paneId: match.paneId,
     herdrSession: match.herdrSession || "",
+    agentKind: proc.agentKind || match.agentKind || "agy",
     agentStatus: match.agentStatus || "",
     conversationId: match.conversationId || "",
     pid: proc.pid ?? null,
@@ -187,10 +233,10 @@ function verifyIdleMatchedPane(pre, ctx, opts, spawnImpl) {
   return { match, herdrSession };
 }
 
-function verifyCleanPaneScreen({ pre, ctx, paneId, herdrSession, spawnImpl }) {
+function verifyCleanPaneScreen({ pre, ctx, paneId, herdrSession, agentKind, spawnImpl }) {
   const screen = readPaneScreen({ herdrBin: pre.herdrBin, herdrSession, paneId, cwd: pre.cwd, spawnImpl });
   if (!screen.ok) return failRecycle("pane_read_failed", { paneId, detail: screen.error });
-  const cleanRes = isHerdrPaneScreenClean(screen.text);
+  const cleanRes = isHerdrPaneScreenClean(screen.text, agentKind);
   if (cleanRes.clean) return null;
   return failRecycle("refused_pane_not_clean", {
     workspace: ctx.ws.workspaceKey,
@@ -199,11 +245,12 @@ function verifyCleanPaneScreen({ pre, ctx, paneId, herdrSession, spawnImpl }) {
   });
 }
 
-function probePaneAgy(pre, ctx, target) {
+function probePaneAgent(pre, ctx, target) {
   return probeHerdrPaneProcessInfo({
     herdrBin: pre.herdrBin,
     herdrSession: target.herdrSession,
     paneId: target.paneId,
+    agentKind: target.agentKind,
     cwd: pre.cwd,
     spawnImpl: target.spawnImpl,
     procReader: ctx.deps.procReader,
@@ -216,53 +263,78 @@ function inspectRecycleTarget(pre, ctx, opts) {
   const idle = verifyIdleMatchedPane(pre, ctx, opts, spawnImpl);
   if (idle.error) return idle;
 
+  const agentKind = idle.match.agentKind || "agy";
   const screenErr = verifyCleanPaneScreen({
     pre,
     ctx,
     paneId: idle.match.paneId,
     herdrSession: idle.herdrSession,
+    agentKind,
     spawnImpl,
   });
   if (screenErr) return { error: screenErr };
 
-  const proc = probePaneAgy(pre, ctx, { paneId: idle.match.paneId, herdrSession: idle.herdrSession, spawnImpl });
-  if (!proc.ok || !proc.agyFound) {
-    return {
-      error: failRecycle("refused_no_agy_process", { workspace: ctx.ws.workspaceKey, paneId: idle.match.paneId }),
-    };
+  const proc = probePaneAgent(pre, ctx, {
+    paneId: idle.match.paneId,
+    herdrSession: idle.herdrSession,
+    agentKind,
+    spawnImpl,
+  });
+  if (!proc.ok || !proc.agentFound) {
+    const reason = isOmpHerdrAgent(agentKind) ? "refused_no_omp_process" : "refused_no_agy_process";
+    return { error: failRecycle(reason, { workspace: ctx.ws.workspaceKey, paneId: idle.match.paneId }) };
   }
-  return { spawnImpl, herdrSession: idle.herdrSession, match: idle.match, proc };
+  const effectiveKind = isOmpHerdrAgent(proc.agentKind || agentKind) ? "omp" : "agy";
+  return { spawnImpl, herdrSession: idle.herdrSession, match: idle.match, proc, agentKind: effectiveKind };
+}
+
+function resolveStartKind(kind) {
+  return isOmpHerdrAgent(kind) ? "omp" : "agy";
+}
+
+function formatStartAgentName(rawAgent, startKind) {
+  const fallback = startKind === "omp" ? "omp-worker" : "agy-worker";
+  return sanitizeSingleLine(rawAgent || fallback, 48).replace(/\s+/g, "-") || fallback;
+}
+
+function clampStartTimeoutMs(rawTimeout) {
+  return Math.max(15_000, Math.min(120_000, Number(rawTimeout || 30_000)));
 }
 
 function buildRecycleCommands(target, ctx, opts) {
-  const { herdrSession, match } = target;
-  const restartArgs = buildRecycleRestartArgs(opts.resumeMode || "continue", match.conversationId);
-  const agentName = sanitizeSingleLine(ctx.wsConfig.agent || "agy-worker", 48).replace(/\s+/g, "-") || "agy-worker";
-  const startTimeoutMs = Math.max(15_000, Math.min(120_000, Number(opts.timeoutMs || 30_000)));
+  const { herdrSession, match, agentKind } = target;
+  const startKind = resolveStartKind(agentKind);
+  const restartArgs = buildRecycleRestartArgs(opts.resumeMode || "continue", match.conversationId, startKind);
+  const agentName = formatStartAgentName(ctx.wsConfig.agent, startKind);
   const exitArgv = buildHerdrSessionArgs(herdrSession, ["agent", "prompt", match.paneId, "/exit"]);
   const startSub = [
     "agent",
     "start",
     agentName,
     "--kind",
-    "agy",
+    startKind,
     "--pane",
     match.paneId,
     "--timeout",
-    String(startTimeoutMs),
+    String(clampStartTimeoutMs(opts.timeoutMs)),
   ];
   if (restartArgs.length > 0) startSub.push("--", ...restartArgs);
   return { restartArgs, exitArgv, startArgv: buildHerdrSessionArgs(herdrSession, startSub) };
 }
 
-function waitForAgyExit({ pre, target, ctx, exitTimeoutMs }) {
+function waitForAgentExit({ pre, target, ctx, exitTimeoutMs }) {
   const sleep = typeof ctx.deps.sleepImpl === "function" ? ctx.deps.sleepImpl : sleepSyncDefault;
   const maxPolls = Math.max(2, Math.ceil(exitTimeoutMs / 500));
-  const probeSpec = { paneId: target.match.paneId, herdrSession: target.herdrSession, spawnImpl: target.spawnImpl };
+  const probeSpec = {
+    paneId: target.match.paneId,
+    herdrSession: target.herdrSession,
+    agentKind: target.agentKind,
+    spawnImpl: target.spawnImpl,
+  };
   for (let i = 0; i < maxPolls; i += 1) {
     sleep(500);
-    const cur = probePaneAgy(pre, ctx, probeSpec);
-    if (cur.ok && !cur.agyFound) return true;
+    const cur = probePaneAgent(pre, ctx, probeSpec);
+    if (cur.ok && !cur.agentFound) return true;
   }
   return false;
 }
@@ -277,11 +349,11 @@ function runGracefulExitStep({ pre, target, cmds, before, ctx, opts }) {
   if (isSpawnErr(exitRun)) {
     return failRecycle("recycle_exit_failed", { paneId: target.match.paneId, error: formatRunErr(exitRun) });
   }
-  const exited = waitForAgyExit({ pre, target, ctx, exitTimeoutMs: Math.max(opts.timeoutMs || 15_000, 15_000) });
+  const exited = waitForAgentExit({ pre, target, ctx, exitTimeoutMs: Math.max(opts.timeoutMs || 15_000, 15_000) });
   return exited ? null : failRecycle("recycle_exit_timeout", { paneId: target.match.paneId, before });
 }
 
-function runStartFreshAgyStep({ pre, target, cmds, before, opts }) {
+function runStartFreshAgentStep({ pre, target, cmds, before, opts }) {
   const startRun = execSyncSafe(target.spawnImpl, {
     bin: pre.herdrBin,
     args: cmds.startArgv,
@@ -296,12 +368,13 @@ function runRecycleApply({ pre, target, cmds, before, ctx, opts }) {
   const exitErr = runGracefulExitStep({ pre, target, cmds, before, ctx, opts });
   if (exitErr) return exitErr;
 
-  const startErr = runStartFreshAgyStep({ pre, target, cmds, before, opts });
+  const startErr = runStartFreshAgentStep({ pre, target, cmds, before, opts });
   if (startErr) return startErr;
 
-  const afterProc = probePaneAgy(pre, ctx, {
+  const afterProc = probePaneAgent(pre, ctx, {
     paneId: target.match.paneId,
     herdrSession: target.herdrSession,
+    agentKind: target.agentKind,
     spawnImpl: target.spawnImpl,
   });
   return {

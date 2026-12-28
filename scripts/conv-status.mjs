@@ -14,11 +14,13 @@ import {
   DEFAULT_RSS_WARN_MIB,
   formatCliServerRunState,
   formatRssCell,
+  isOmpHerdrAgent,
   matchHerdrWorkspacePane,
   probeAgyConversations,
   probeCliServer,
   probeHerdrPaneProcessInfo,
   probeHerdrSnapshot,
+  probeOmpPaneScreenBusy,
 } from "./cli-surface.mjs";
 import { getConversation, isConversationBusy, listConversations, resolveConversationEnv } from "./conv-client.mjs";
 import { executeSurfaceDispatch, failDispatch } from "./conv-dispatch.mjs";
@@ -514,11 +516,11 @@ function resolveEffectiveRssWarnMiB(opts, env) {
 }
 
 function hasValidProcRss(proc) {
-  return Boolean(proc?.ok && proc.agyFound && proc.rssMiB !== null);
+  return Boolean(proc?.ok && (proc.agentFound || proc.agyFound) && proc.rssMiB !== null);
 }
 
 function formatHerdrProcFields(proc, warnMiB) {
-  return {
+  const fields = {
     pid: proc.pid,
     rss_mib: proc.rssMiB,
     swap_mib: proc.swapMiB ?? 0,
@@ -526,6 +528,8 @@ function formatHerdrProcFields(proc, warnMiB) {
     rss_warn: warnMiB > 0 && proc.rssMiB >= warnMiB,
     rss: formatRssCell(proc.rssMiB, warnMiB),
   };
+  if (proc.agentKind) fields.agent_kind = proc.agentKind;
+  return fields;
 }
 
 function probeHerdrRowProcess({ hit, ws, probes, dir, platform }) {
@@ -533,15 +537,33 @@ function probeHerdrRowProcess({ hit, ws, probes, dir, platform }) {
     ...probes.herdrProcOpts,
     herdrSession: hit.herdrSession || ws.config.herdrSession || "",
     paneId: hit.paneId,
+    agentKind: hit.agentKind,
     cwd: dir,
     platform,
   });
 }
 
+function needsOmpScreenProbe(hit, probes) {
+  if (!hit.pane || hit.busy) return false;
+  return Boolean(probes.herdrProcOpts) && isOmpHerdrAgent(hit.agentKind);
+}
+
+function resolveHerdrRowRunState({ hit, ws, probes, dir }) {
+  if (!needsOmpScreenProbe(hit, probes)) return hit.status;
+  const screen = probeOmpPaneScreenBusy({
+    ...probes.herdrProcOpts,
+    herdrSession: hit.herdrSession || ws.config.herdrSession || "",
+    paneId: hit.paneId,
+    cwd: dir,
+  });
+  return screen.busy ? "HERDR_WORKING" : hit.status;
+}
+
 function buildHerdrSurfaceCells(ws, probes, platform) {
   const dir = ws.config.workspaceDir || ws.workspaceKey;
   const hit = matchHerdrWorkspacePane(probes.herdr, dir, platform, ws.config.herdrSession || "");
-  const base = { active_conv: hit.conversationId || hit.paneId || "-", runState: hit.status, updated: "-" };
+  const runState = resolveHerdrRowRunState({ hit, ws, probes, dir });
+  const base = { active_conv: hit.conversationId || hit.paneId || "-", runState, updated: "-" };
   if (!hit.pane || !probes.herdrProcOpts) return base;
   const proc = probeHerdrRowProcess({ hit, ws, probes, dir, platform });
   if (!hasValidProcRss(proc)) return base;
