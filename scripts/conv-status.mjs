@@ -26,14 +26,24 @@ import { getConversation, isConversationBusy, listConversations, resolveConversa
 import { executeSurfaceDispatch, failDispatch } from "./conv-dispatch.mjs";
 import { DEFAULT_RECYCLE_MIN_RSS_MIB, executeHerdrRecycle, VALID_RESUME_MODES } from "./conv-recycle.mjs";
 import {
+  getHcTargetRef,
+  matchHcWorkspaceTerminal,
+  probeHcProcessMetrics,
+  probeHcSnapshot,
+  probeHcTerminalDetail,
+  resolveHcTerminalStatus,
+} from "./hc-surface.mjs";
+import {
   attachStdoutEpipeHandler,
   classifyInbox,
   createMcpSessionCache,
   createRetryBudget,
+  DEFAULT_HC_BIN,
   DEFAULT_WATCHER_TIMEOUT_MS,
   fetchInbox,
   listConfiguredWorkspaces,
   loadAgentMailConfig,
+  normalizeHcTerminalName,
   normalizeSurface,
   normalizeWorkspacePath,
   runBoundedPool,
@@ -79,6 +89,8 @@ function createDefaultStatusOpts() {
     herdrSession: "",
     herdrPane: "",
     herdrSubmit: false,
+    hcBin: "",
+    hcTerminalName: "",
     cliFallbackDispatch: false,
     allowFrom: [],
     requireTag: "",
@@ -228,6 +240,14 @@ const VALUE_SETTERS = {
   },
   "--herdr-pane": (o, v) => {
     o.herdrPane = String(v).trim();
+  },
+  "--hc-bin": (o, v) => {
+    const val = String(v).trim();
+    if (val && val.length <= 512) o.hcBin = val;
+  },
+  "--hc-terminal": (o, v) => {
+    const name = normalizeHcTerminalName(v);
+    if (name) o.hcTerminalName = name;
   },
   "--allow-from": (o, v) => {
     o.allowFrom.push(...splitCsv(v));
@@ -613,11 +633,62 @@ function buildCliDispatchCells(config, probes) {
   };
 }
 
+function formatHcRowProcFields(proc, agentKind, warnMiB) {
+  const fields = {
+    pid: proc.pid,
+    rss_mib: proc.rssMiB,
+    swap_mib: proc.swapMiB ?? 0,
+    uptime_s: proc.uptimeSec ?? null,
+    rss_warn: warnMiB > 0 && proc.rssMiB >= warnMiB,
+    rss: formatRssCell(proc.rssMiB, warnMiB),
+  };
+  if (agentKind) fields.agent_kind = agentKind;
+  return fields;
+}
+
+function resolveHcRowBin(ws, hcProcOpts) {
+  if (hcProcOpts?.hcBin) return hcProcOpts.hcBin;
+  return ws.config.hcBin || DEFAULT_HC_BIN;
+}
+
+function attachHcRowMetrics(base, status, proc, warnMiB) {
+  if (proc.rssMiB === null) return status.agentKind ? { ...base, agent_kind: status.agentKind } : base;
+  return { ...base, ...formatHcRowProcFields(proc, status.agentKind, warnMiB) };
+}
+
+function buildHcBaseCells(target, status, detail) {
+  const base = { active_conv: target || "-", runState: status.runState, updated: "-" };
+  if (typeof detail?.turn === "number") base.hc_turn = detail.turn;
+  return base;
+}
+
+function buildHcSurfaceCells(ws, probes, platform) {
+  const dir = ws.config.workspaceDir || ws.workspaceKey;
+  const match = matchHcWorkspaceTerminal(probes.hc, dir, platform, ws.config.hcTerminalName || "");
+  if (!match.terminal) return { active_conv: "-", runState: match.status, updated: "-" };
+
+  const target = getHcTargetRef(match.terminal);
+  const hcOpts = probes.hcProcOpts || {};
+  const hcBin = resolveHcRowBin(ws, hcOpts);
+  const detailRes = probeHcTerminalDetail({ hcBin, target, cwd: dir, spawnImpl: hcOpts.spawnImpl });
+  const detail = detailRes.ok ? detailRes.terminal : match.terminal;
+  const status = resolveHcTerminalStatus(detail, {
+    hcBin,
+    cwd: dir,
+    spawnImpl: hcOpts.spawnImpl,
+    agentKind: ws.config.herdrAgentKind || "",
+  });
+  const base = buildHcBaseCells(target, status, detail);
+  const proc = probeHcProcessMetrics(detail, { procReader: hcOpts.procReader, platform, spawnImpl: hcOpts.spawnImpl });
+  return attachHcRowMetrics(base, status, proc, probes.rssWarnMiB ?? DEFAULT_RSS_WARN_MIB);
+}
+
 function resolveSurfaceCells(ws, surface, probes, platform) {
   if (surface === "remote-mail") return { active_conv: "-", runState: "REMOTE_MAIL", updated: "-" };
   if (surface === "ide-conversation") return buildIdeSurfaceCells(ws.config, probes);
   if (surface === "cli-server") return buildCliServerCells(ws.config, probes);
   if (surface === "cli-herdr") return buildHerdrSurfaceCells(ws, probes, platform);
+  if (surface === "cli-hc") return buildHcSurfaceCells(ws, probes, platform);
   return buildCliDispatchCells(ws.config, probes);
 }
 
@@ -673,19 +744,31 @@ function needsAnchorProbe(surface, config) {
   return ANCHOR_CLI_SURFACES.has(surface) && Boolean(config.conversationAnchorId);
 }
 
+function recordHcSurfaceNeed(ws, req) {
+  req.needsHc = true;
+  if (!req.firstHcBin && ws.config.hcBin) req.firstHcBin = ws.config.hcBin;
+}
+
+function recordWorkspaceProbeNeed(ws, req) {
+  const surface = ws.config.surface || "cli-dispatch";
+  if (surface === "ide-conversation") req.ideWorkspaces.push(ws);
+  else if (surface === "cli-server") req.needsCliServer = true;
+  else if (surface === "cli-herdr") req.needsHerdr = true;
+  else if (surface === "cli-hc") recordHcSurfaceNeed(ws, req);
+  if (needsAnchorProbe(surface, ws.config)) req.needsCliConvs = true;
+}
+
 function inspectRequiredSurfaceProbes(workspaces) {
-  const ideWorkspaces = [];
-  let needsCliServer = false;
-  let needsCliConvs = false;
-  let needsHerdr = false;
-  for (const ws of workspaces) {
-    const surface = ws.config.surface || "cli-dispatch";
-    if (surface === "ide-conversation") ideWorkspaces.push(ws);
-    else if (surface === "cli-server") needsCliServer = true;
-    else if (surface === "cli-herdr") needsHerdr = true;
-    if (needsAnchorProbe(surface, ws.config)) needsCliConvs = true;
-  }
-  return { ideWorkspaces, needsCliServer, needsCliConvs, needsHerdr };
+  const req = {
+    ideWorkspaces: [],
+    needsCliServer: false,
+    needsCliConvs: false,
+    needsHerdr: false,
+    needsHc: false,
+    firstHcBin: "",
+  };
+  for (const ws of workspaces) recordWorkspaceProbeNeed(ws, req);
+  return req;
 }
 
 function buildCliServerSummary(probe) {
@@ -703,6 +786,7 @@ function buildCliServerSummary(probe) {
 
 function runNonIdeSurfaceProbes(req, opts, deps, probeCwd) {
   const agySpec = { agyBin: opts.agyBin, cwd: probeCwd, spawnImpl: deps.spawnImpl, timeoutMs: opts.timeoutMs };
+  const effectiveHcBin = opts.hcBin || req.firstHcBin || DEFAULT_HC_BIN;
   return {
     cliServer: req.needsCliServer ? probeCliServer(agySpec) : null,
     cliConvs: req.needsCliConvs ? probeAgyConversations(agySpec) : null,
@@ -714,6 +798,7 @@ function runNonIdeSurfaceProbes(req, opts, deps, probeCwd) {
           spawnImpl: deps.spawnImpl,
         })
       : null,
+    hc: req.needsHc ? probeHcSnapshot({ hcBin: effectiveHcBin, cwd: probeCwd, spawnImpl: deps.spawnImpl }) : null,
   };
 }
 
@@ -723,10 +808,30 @@ function buildLsStatusMeta(lsEnv, lsData) {
   return { lsOk, lsError };
 }
 
-function attachOptionalProbeSummaries(output, cliServer, herdr) {
-  if (cliServer) output.cliServer = buildCliServerSummary(cliServer);
-  if (herdr) output.herdr = { ok: herdr.ok, paneCount: herdr.panes.length };
+function attachOptionalProbeSummaries(output, nonIde) {
+  if (nonIde.cliServer) output.cliServer = buildCliServerSummary(nonIde.cliServer);
+  if (nonIde.herdr) output.herdr = { ok: nonIde.herdr.ok, paneCount: nonIde.herdr.panes.length };
+  if (nonIde.hc) output.hc = { ok: nonIde.hc.ok, terminalCount: nonIde.hc.terminals.length };
   return output;
+}
+
+function buildStatusProbes({ req, opts, env, deps, nonIde, lsMeta, lsData }) {
+  return {
+    ...lsMeta,
+    lsData,
+    ...nonIde,
+    rssWarnMiB: resolveEffectiveRssWarnMiB(opts, env),
+    herdrProcOpts: req.needsHerdr
+      ? { herdrBin: opts.herdrBin, spawnImpl: deps.spawnImpl, procReader: deps.procReader }
+      : null,
+    hcProcOpts: req.needsHc
+      ? {
+          hcBin: opts.hcBin || req.firstHcBin || DEFAULT_HC_BIN,
+          spawnImpl: deps.spawnImpl,
+          procReader: deps.procReader,
+        }
+      : null,
+  };
 }
 
 export async function runStatusCommand(opts, env = process.env, deps = {}) {
@@ -755,28 +860,18 @@ export async function runStatusCommand(opts, env = process.env, deps = {}) {
   ]);
 
   const nonIde = runNonIdeSurfaceProbes(req, opts, deps, deps.cwd || process.cwd());
-  const { lsOk, lsError } = buildLsStatusMeta(lsEnv, lsData);
-  const probes = {
-    lsOk,
-    lsError,
-    lsData,
-    ...nonIde,
-    rssWarnMiB: resolveEffectiveRssWarnMiB(opts, env),
-    herdrProcOpts: req.needsHerdr
-      ? { herdrBin: opts.herdrBin, spawnImpl: deps.spawnImpl, procReader: deps.procReader }
-      : null,
-  };
+  const lsMeta = buildLsStatusMeta(lsEnv, lsData);
+  const probes = buildStatusProbes({ req, opts, env, deps, nonIde, lsMeta, lsData });
   const rows = workspaces.map((ws) => buildStatusRow({ ws, inboxMap, probes, platform }));
   const output = attachOptionalProbeSummaries(
     {
       event: "agent_mail_conv_status",
       sourcePath,
-      ls: lsOk ? { ok: true } : { ok: false, error: lsError },
+      ls: lsMeta.lsOk ? { ok: true } : { ok: false, error: lsMeta.lsError },
       count: rows.length,
       rows,
     },
-    nonIde.cliServer,
-    nonIde.herdr,
+    nonIde,
   );
   return { ok: true, exitCode: 0, output };
 }

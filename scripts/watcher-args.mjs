@@ -62,6 +62,8 @@ function createDefaultWatcherOpts() {
     herdrAutostartCooldownMs: DEFAULT_HERDR_AUTOSTART_COOLDOWN_MS,
     herdrAutostartTimeoutMs: DEFAULT_HERDR_AUTOSTART_TIMEOUT_MS,
     herdrAutostartManual: false,
+    hcBin: "",
+    hcTerminalName: "",
     conversationCreate: false,
     conversationAnnotate: false,
     conversationFallbackNotify: false,
@@ -167,7 +169,7 @@ const BOOL_FLAG_SETTERS = {
   },
 };
 
-const VALID_WATCHER_MODES = new Set(["dispatch", "herdr", "conversation", "cli-server", "auto"]);
+const VALID_WATCHER_MODES = new Set(["dispatch", "herdr", "hc", "conversation", "cli-server", "auto"]);
 
 function setModeOpt(o, val) {
   const m = String(val).trim().toLowerCase();
@@ -194,6 +196,19 @@ function setHerdrAutostartCmdOpt(o, val) {
   const clean = String(val ?? "").trim();
   if (!clean || clean.length > 512) return;
   if (!/[\r\n\0]/.test(clean)) o.herdrAutostartCmd = clean;
+}
+
+function setHcBinOpt(o, val) {
+  const clean = String(val ?? "").trim();
+  if (!clean || clean.length > 512) return;
+  if (!/[\r\n\0]/.test(clean)) o.hcBin = clean;
+}
+
+function setHcTerminalOpt(o, val) {
+  const clean = String(val ?? "")
+    .trim()
+    .toLowerCase();
+  if (/^[a-z0-9][a-z0-9_-]{0,31}$/.test(clean)) o.hcTerminalName = clean;
 }
 
 const VALUE_FLAG_SETTERS = {
@@ -238,6 +253,8 @@ const VALUE_FLAG_SETTERS = {
     o.herdrPane = v.trim();
   },
   "--herdr-autostart-cmd": setHerdrAutostartCmdOpt,
+  "--hc-bin": setHcBinOpt,
+  "--hc-terminal": setHcTerminalOpt,
   "--herdr-autostart-cooldown-ms": (o, v) => {
     o.herdrAutostartCooldownMs = parsePositiveInt(v, DEFAULT_HERDR_AUTOSTART_COOLDOWN_MS, 0, 86_400_000);
   },
@@ -484,7 +501,7 @@ export function printWatcherHelp() {
       "Options:",
       "  --cwd <dir>                    Workspace directory for config/worktree lookup",
       "  --config <file>                Explicit agent-mail.json config path",
-      "  --mode <notify|herdr|dispatch|conversation|cli-server|auto> Watcher mode (default: notify)",
+      "  --mode <notify|herdr|hc|dispatch|conversation|cli-server|auto> Watcher mode (default: notify)",
       "  --harness <agy|omp>            Dispatch CLI harness (default: agy)",
       "  --herdr-bin <bin>              Herdr CLI binary (default: herdr)",
       "  --herdr-session <name>         Explicit Herdr named session (passed as --session <name>)",
@@ -498,6 +515,8 @@ export function printWatcherHelp() {
       "  --herdr-autostart-cooldown-ms <ms> Per-workspace autostart cooldown in ms (default: 120000)",
       "  --herdr-autostart-timeout-ms <ms>  Autostart readiness timeout up to 180000 ms (default: 45000)",
       "  --herdr-autostart-manual       Explicitly allow autostarting workspaces marked bootTier=manual",
+      "  --hc-bin <bin>                 herdr-core CLI binary (default: herdr-core, fallback hc)",
+      "  --hc-terminal <name>           Explicit herdr-core terminal name (^[a-z0-9][a-z0-9_-]{0,31}$)",
       "  --conversation-stage           In conversation mode, preview without creating (default)",
       "  --conversation-create          In conversation mode, create via ConversationService",
       "  --conversation-annotate        Star + tag needs-attention on anchor for [BLOCKED]/high-ACK",

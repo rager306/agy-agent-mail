@@ -692,3 +692,19 @@ export function formatRssCell(rssMiB, warnMiB = DEFAULT_RSS_WARN_MIB) {
   const base = rssMiB >= 1024 ? `${(rssMiB / 1024).toFixed(1)}G` : `${Math.round(rssMiB)}M`;
   return warnMiB > 0 && rssMiB >= warnMiB ? `${base}!` : base;
 }
+
+export {
+  detectHcAgentKind,
+  formatHcRunState,
+  getHcTargetRef,
+  matchHcWorkspaceTerminal,
+  normalizeHcLaunchName,
+  parseHcGetJson,
+  parseHcLsJson,
+  probeHcProcessMetrics,
+  probeHcSnapshot,
+  probeHcTerminalDetail,
+  probeHcTerminalScreen,
+  resolveHcTerminalStatus,
+  runHcCmd,
+} from "./hc-surface.mjs";

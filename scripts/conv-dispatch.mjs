@@ -17,7 +17,8 @@ import {
   isUnsupportedWinCmdShim,
 } from "./cli-surface.mjs";
 import { createConversation, resolveConversationEnv } from "./conv-client.mjs";
-import { fetchInbox, normalizeSurface, redactSecretsSingleLine } from "./mail-lib.mjs";
+import { runHcCmd } from "./hc-surface.mjs";
+import { DEFAULT_HC_BIN, fetchInbox, normalizeSurface, redactSecretsSingleLine } from "./mail-lib.mjs";
 import { applyExecutionGate, buildDispatchArgv, buildDispatchPrompt, summarizeMessage } from "./watcher-args.mjs";
 import { checkCliServerPreflight } from "./watcher-cli-server.mjs";
 import {
@@ -27,6 +28,7 @@ import {
   resolveEffectiveEnvironmentId,
   validateTargetProjectId,
 } from "./watcher-conversation.mjs";
+import { findHcTargetTerminal } from "./watcher-hc.mjs";
 import { findHerdrTargetPane } from "./watcher-modes.mjs";
 import { execSyncSafe } from "./watcher-state.mjs";
 
@@ -375,10 +377,71 @@ async function verifyGatedMessage(ctx, opts) {
   return { message: msgRes.message };
 }
 
+function buildHcDispatchOutput(params) {
+  const { ctx, hcBin, target, argv, message, dryRun } = params;
+  return {
+    ok: true,
+    exitCode: 0,
+    output: {
+      event: dryRun ? "agent_mail_conv_dispatch_dry_run" : "agent_mail_conv_dispatched",
+      surface: "cli-hc",
+      workspace: ctx.ws.workspaceKey,
+      agent: ctx.wsConfig.agent,
+      action: "submit",
+      target,
+      bin: hcBin,
+      argv,
+      message: summarizeMessage(message),
+    },
+  };
+}
+
+function resolveHcBinForDispatch(opts, wsConfig) {
+  return opts.hcBin || wsConfig.hcBin || DEFAULT_HC_BIN;
+}
+
+function locateCliHcTarget(ctx, opts, hcBin) {
+  const found = findHcTargetTerminal({
+    hcBin,
+    hcTerminalName: opts.hcTerminalName || ctx.wsConfig.hcTerminalName || "",
+    cwd: resolveWorkspaceCwd(ctx),
+    platform: resolvePlatform(ctx),
+    spawnImpl: resolveSpawn(ctx),
+    agentKind: ctx.wsConfig.herdrAgentKind || "",
+  });
+  if (found.ok) return { ok: true, target: found.target };
+  const reason = found.reason === "pane_busy" ? "deferred_busy" : found.reason;
+  return { ok: false, error: failDispatch(reason, { surface: "cli-hc", workspace: ctx.ws.workspaceKey }) };
+}
+
+function executeCliHcSend({ ctx, hcBin, target, argv, message }) {
+  const run = runHcCmd(resolveSpawn(ctx), { hcBin, args: argv, cwd: resolveWorkspaceCwd(ctx), timeout: 15_000 });
+  if (!isRunFailure(run)) return buildHcDispatchOutput({ ctx, hcBin, target, argv, message, dryRun: false });
+  return failDispatch("hc_dispatch_failed", {
+    surface: "cli-hc",
+    target,
+    exitStatus: run?.status ?? null,
+    error: formatRunFailureTail(run),
+  });
+}
+
+function dispatchCliHc(ctx, opts, message) {
+  const hcBin = resolveHcBinForDispatch(opts, ctx.wsConfig);
+  if (isUnsupportedWinCmdShim(resolvePlatform(ctx), hcBin)) {
+    return failDispatch("unsupported_cmd_shim", { surface: "cli-hc", bin: hcBin });
+  }
+  const located = locateCliHcTarget(ctx, opts, hcBin);
+  if (!located.ok) return located.error;
+  const argv = ["send", located.target, buildDispatchPrompt(ctx.wsConfig, [message])];
+  if (opts.dryRun) return buildHcDispatchOutput({ ctx, hcBin, target: located.target, argv, message, dryRun: true });
+  return executeCliHcSend({ ctx, hcBin, target: located.target, argv, message });
+}
+
 const SURFACE_DISPATCHERS = {
   "ide-conversation": dispatchIdeConversation,
   "cli-server": dispatchCliServer,
   "cli-herdr": dispatchCliHerdr,
+  "cli-hc": dispatchCliHc,
   "cli-dispatch": (ctx, opts, message) =>
     runHeadlessSurfaceDispatch({ ctx, opts, message, surface: "cli-dispatch", forceAgy: false }),
 };

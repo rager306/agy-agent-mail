@@ -42,6 +42,7 @@ import {
 } from "./watcher-args.mjs";
 import { buildRemoteMailRefusal, runCliServerMode, runRemoteMailSurfaceGuard } from "./watcher-cli-server.mjs";
 import { annotateOnEarlyTriage, runConversationMode, selectUnannotatedEscalations } from "./watcher-conversation.mjs";
+import { findHcTargetTerminal, runHcMode } from "./watcher-hc.mjs";
 import { normalizeHerdrAgentName } from "./watcher-herdr-autostart.mjs";
 import { findHerdrTargetPane, runDecisionTriageStep, runDispatchMode, runHerdrMode } from "./watcher-modes.mjs";
 import { acquireLock, emitNotifyResult, releaseLock, watcherKey } from "./watcher-state.mjs";
@@ -55,6 +56,7 @@ export {
   DEFAULT_DISPATCH_MAX_PER_HOUR,
   DEFAULT_DISPATCH_TIMEOUT_MS,
   DEFAULT_HERDR_AUTOSTART_COOLDOWN_MS,
+  findHcTargetTerminal,
   findHerdrTargetPane,
   LOCK_STALE_MS,
   MAX_DISPATCH_IDS,
@@ -112,6 +114,7 @@ const SURFACE_TO_WATCHER_MODE = {
   "ide-conversation": "conversation",
   "cli-server": "cli-server",
   "cli-herdr": "herdr",
+  "cli-hc": "hc",
   "cli-dispatch": "dispatch",
   "remote-mail": "remote-mail",
 };
@@ -123,15 +126,19 @@ function resolveEffectiveWatcherMode(opts, config) {
   return opts.mode;
 }
 
+function isTerminalInteractiveMode(effectiveMode) {
+  return effectiveMode === "herdr" || effectiveMode === "hc";
+}
+
 function isExecGateEnforced(effectiveMode, opts) {
   if (effectiveMode === "dispatch" || effectiveMode === "cli-server") return true;
-  if (effectiveMode === "herdr" && opts.herdrSubmit) return true;
+  if (isTerminalInteractiveMode(effectiveMode) && opts.herdrSubmit) return true;
   return effectiveMode === "conversation" && opts.conversationCreate;
 }
 
 function shouldUseSessionActionable(effectiveMode, opts, enforceExecGate) {
   if (!enforceExecGate || opts.dispatchAll) return true;
-  return effectiveMode === "herdr" && opts.herdrSubmit && opts.herdrFyiSubmit;
+  return isTerminalInteractiveMode(effectiveMode) && opts.herdrSubmit && opts.herdrFyiSubmit;
 }
 
 function selectFreshCandidates(messages, config, opts, seenList) {
@@ -161,6 +168,7 @@ function buildTriageExtras(triage) {
 const MODE_HANDLERS = {
   "remote-mail": runRemoteMailSurfaceGuard,
   herdr: runHerdrMode,
+  hc: runHcMode,
   conversation: runConversationMode,
   "cli-server": runCliServerMode,
   dispatch: runDispatchMode,
@@ -185,6 +193,8 @@ function resolveMergedModeOpts(opts, config, effectiveMode) {
     bootTier: pickFirstNonEmpty(config.bootTier, ""),
     bootResumeMode: pickFirstNonEmpty(config.bootResumeMode, "auto"),
     herdrAgentKind: pickFirstNonEmpty(config.herdrAgentKind, resolveDefaultAgentKind(opts.harness)),
+    hcBin: pickFirstNonEmpty(opts.hcBin, config.hcBin),
+    hcTerminalName: pickFirstNonEmpty(opts.hcTerminalName, config.hcTerminalName),
   };
 }
 

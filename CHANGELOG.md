@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.9.0
+
+- **`herdr-core` (`surface: "cli-hc"`) surface probe, status, dispatch, Wake-on-Mail, and safe recycle (`scripts/hc-surface.mjs`, `scripts/watcher-hc.mjs`, `scripts/hc-recycle.mjs`, `scripts/mail-config.mjs`, `scripts/cli-surface.mjs`, `scripts/conv-status.mjs`, `scripts/conv-dispatch.mjs`, `scripts/conv-recycle.mjs`, `scripts/mail-watcher.mjs`):**
+  - Added trusted-only `surface: "cli-hc"` to `VALID_SURFACES`, plus optional `hcBin` (default `herdr-core`, fallback `hc`), `hcTerminalName` (`^[a-z0-9][a-z0-9_-]{0,31}$`), and `AGY_AGENT_MAIL_HC_BIN` / `AGY_AGENT_MAIL_HC_TERMINAL_NAME` env overrides (strictly ignored in untrusted `.agents/agent-mail.json`).
+  - Added `hc ls --json` + `hc get <name|addr> --json` probing with OSC 7501 state mapping (`working` -> `HC_WORKING`, `blocked` -> `HC_BLOCKED`, `idle|done` -> `HC_IDLE`, `error` -> `HC_ERROR`), `hc read --lines 18 <target>` screen fallback for non-OSC-7501 agents like `omp` (`reported: false`), and live RSS/swap/uptime telemetry from `foreground.pid` / `pid`.
+  - Added `mail-watcher.mjs` (`--mode auto` / `--mode hc`) and `conv-status.mjs dispatch` prompt delivery via `hc send <target> <text>` preserving all fail-closed security gates, Tier-2 Wake-on-Mail (`--herdr-autostart` via `herdrAutostartCmd` or native `hc run --bg --no-parent --outlive-parent --name <name> --cwd <cwd> -- <agy|omp>` + `hc get` idle polling), and safe idle-only `conv-status.mjs recycle` (`hc send <target> "/exit"` -> wait exit -> `hc rm <target>` -> `hc run ... -- <agy|omp> [-c]`).
+
 ## 1.8.0
 
 - **Tier-2 Wake-on-Mail (`--herdr-autostart`) for stopped `cli-herdr` sessions (`scripts/watcher-herdr-autostart.mjs`, `scripts/mail-config.mjs`, `scripts/watcher-args.mjs`, `scripts/watcher-modes.mjs`, `scripts/mail-watcher.mjs`):**
