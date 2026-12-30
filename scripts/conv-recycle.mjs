@@ -21,6 +21,7 @@ import {
   probeHerdrSnapshot,
 } from "./cli-surface.mjs";
 import { failDispatch } from "./conv-dispatch.mjs";
+import { executeHcRecycle } from "./hc-recycle.mjs";
 import { redactSecretsSingleLine, sanitizeSingleLine } from "./mail-lib.mjs";
 import { execSyncSafe } from "./watcher-state.mjs";
 
@@ -427,6 +428,9 @@ function buildPreviewRecycleResult(ctx, pre, before, cmds) {
 }
 
 export function executeHerdrRecycle(ctx, opts) {
+  if ((ctx.wsConfig.surface || "cli-dispatch") === "cli-hc") {
+    return executeHcRecycle(ctx, opts, { isHerdrPaneScreenClean, buildRecycleRestartArgs });
+  }
   const pre = validateRecyclePreconditions(ctx, opts);
   if (pre.error) return pre.error;
 

@@ -71,7 +71,7 @@ function defaultSleepAsync(ms) {
   });
 }
 
-function resolveSleepFn(deps) {
+export function resolveSleepFn(deps) {
   return typeof deps?.sleepImpl === "function" ? deps.sleepImpl : defaultSleepAsync;
 }
 
@@ -137,7 +137,7 @@ function resolveTargetHerdrSession(requestedSession, target) {
   return isValidHerdrSession(paneSess) ? paneSess : "";
 }
 
-function recordAutostartAttemptTimestamp(ctx) {
+export function recordAutostartAttemptTimestamp(ctx) {
   if (ctx.opts.dryRun) return;
   saveWatcherState(
     ctx.statePath,
@@ -159,7 +159,7 @@ function attachOptionalFailureFields(output, info) {
   if (info.launchMethod) output.launchMethod = info.launchMethod;
 }
 
-function buildAutostartFailureResult(ctx, info) {
+export function buildAutostartFailureResult(ctx, info) {
   const output = {
     event: "agent_mail_herdr_autostart_failed",
     reason: info.reason,
@@ -174,7 +174,7 @@ function buildAutostartFailureResult(ctx, info) {
   return { silent: false, status: "herdr_autostart_failed", output, exitCode: 1 };
 }
 
-function buildAutostartDryRunResult(ctx, plan) {
+export function buildAutostartDryRunResult(ctx, plan) {
   const output = {
     event: "agent_mail_herdr_autostart_dry_run",
     strategy: plan.strategy,
@@ -198,13 +198,13 @@ function isRunError(run) {
   return Boolean(run?.error) || run?.status !== 0;
 }
 
-function resolveAgentKind(opts, config) {
+export function resolveAgentKind(opts, config) {
   const fallback = opts.harness === "omp" ? "omp" : "agy";
   const raw = firstNonEmpty(opts.herdrAgentKind, config.herdrAgentKind, fallback);
   return isOmpHerdrAgent(raw) ? "omp" : "agy";
 }
 
-function resolveExternalCmd(opts, config) {
+export function resolveExternalCmd(opts, config) {
   return firstNonEmpty(opts.herdrAutostartCmd, config.herdrAutostartCmd);
 }
 
