@@ -35,6 +35,7 @@ import {
   normalizeSeenIds,
   summarizeMessage,
 } from "./watcher-args.mjs";
+import { attemptHerdrAutostart } from "./watcher-herdr-autostart.mjs";
 import {
   buildNotifyEvent,
   checkRateLimit,
@@ -109,6 +110,7 @@ function selectIdleOrReportReason(matched, probeCtx) {
     ok: false,
     reason: busy ? "pane_busy" : "no_idle_agent_pane",
     matchedPaneIds: matched.map((p) => p.pane_id),
+    matchedPanes: matched,
   };
 }
 
@@ -440,7 +442,7 @@ export async function runDecisionTriageStep(ctx) {
   return applyExecModeTriageBuckets(ctx, buckets, triageSummary);
 }
 
-function buildHerdrDeferredResult(ctx, reason) {
+function buildHerdrDeferredResult(ctx, reason, extra = {}) {
   return {
     silent: false,
     status: "herdr_deferred",
@@ -450,6 +452,7 @@ function buildHerdrDeferredResult(ctx, reason) {
       agent: ctx.config.agent,
       hubProject: ctx.config.hubProject,
       count: ctx.summaries.length,
+      ...extra,
       ...ctx.triageExtras,
       messages: ctx.summaries,
     },
@@ -457,12 +460,12 @@ function buildHerdrDeferredResult(ctx, reason) {
   };
 }
 
-async function handleMissingHerdrPane(ctx, reason) {
-  if (!ctx.opts.herdrFallbackNotify) return buildHerdrDeferredResult(ctx, reason);
+async function handleMissingHerdrPane(ctx, reason, extra = {}) {
+  if (!ctx.opts.herdrFallbackNotify) return buildHerdrDeferredResult(ctx, reason, extra);
   const fallback = await emitNotifyResult({ ...ctx, fresh: ctx.batch, seenList: ctx.activeSeenList });
   if (fallback.output) {
     fallback.output.herdrFallbackReason = reason;
-    Object.assign(fallback.output, ctx.triageExtras);
+    Object.assign(fallback.output, extra, ctx.triageExtras);
   }
   return fallback;
 }
@@ -516,7 +519,15 @@ const HERDR_SUCCESS_META = {
   fyi_submit: { event: "agent_mail_herdr_fyi_submitted", status: "herdr_fyi_submitted" },
 };
 
-function persistAndBuildHerdrSuccess({ ctx, paneId, action, autonomous = false, toast, herdrSession = "" }) {
+function persistAndBuildHerdrSuccess({
+  ctx,
+  paneId,
+  action,
+  autonomous = false,
+  toast,
+  herdrSession = "",
+  autostartMeta = null,
+}) {
   const isSubmit = ctx.opts.herdrSubmit;
   const nextHistory = isSubmit ? [...ctx.prevDispatches, ctx.now] : ctx.prevDispatches;
   const patch = { seenIds: ctx.nextSeen, dispatchHistory: nextHistory, lastPollTs: ctx.now };
@@ -533,6 +544,7 @@ function persistAndBuildHerdrSuccess({ ctx, paneId, action, autonomous = false, 
   };
   if (autonomous) output.autonomous = true;
   if (herdrSession) output.herdrSession = herdrSession;
+  if (autostartMeta) output.autostart = autostartMeta;
   return { silent: false, status: meta.status, output, exitCode: 0 };
 }
 
@@ -578,7 +590,7 @@ function resolvePreferredSession(primary, fallback) {
   return primary || fallback || "";
 }
 
-function executeHerdrDelivery(ctx, paneId, herdrSession, cmd) {
+function executeHerdrDelivery({ ctx, paneId, herdrSession, cmd, autostartMeta = null }) {
   const toast = sendHerdrSummaryToast(ctx, herdrSession);
   const run = execSyncSafe(ctx.spawnImpl, { bin: ctx.opts.herdrBin, args: cmd.argv, cwd: ctx.cwd, timeout: 15_000 });
   if (run?.error || run?.status !== 0) {
@@ -598,6 +610,7 @@ function executeHerdrDelivery(ctx, paneId, herdrSession, cmd) {
     autonomous: cmd.autonomous === true,
     toast,
     herdrSession,
+    autostartMeta,
   });
 }
 
@@ -608,13 +621,28 @@ function resolveHerdrPromptSpec(opts, config, batch) {
   return { isFyi, autonomous, promptText };
 }
 
+async function resolveOrWakeHerdrTarget(ctx, target, requestedSession) {
+  if (target.ok) return { ok: true, target, autostartMeta: null };
+  const wake = await attemptHerdrAutostart(ctx, target, requestedSession, findHerdrTargetPane);
+  if (wake.outcome === "woken") return { ok: true, target: wake.target, autostartMeta: wake.autostartMeta };
+  if (wake.outcome === "result") return { ok: false, result: wake.result };
+  if (wake.outcome === "deferred") {
+    return {
+      ok: false,
+      result: await handleMissingHerdrPane(ctx, wake.reason, { nextAllowedInMs: wake.nextAllowedInMs }),
+    };
+  }
+  const extra = ctx.opts.herdrAutostart && wake.skipReason ? { autostartSkippedReason: wake.skipReason } : {};
+  return { ok: false, result: await handleMissingHerdrPane(ctx, target.reason, extra) };
+}
+
 export async function runHerdrMode(ctx) {
   const early = checkHerdrPreconditions(ctx);
   if (early) return early;
 
   const { opts, config, cwd, platform, spawnImpl, batch } = ctx;
   const requestedSession = resolvePreferredSession(opts.herdrSession, config.herdrSession);
-  const target = findHerdrTargetPane({
+  const initialTarget = findHerdrTargetPane({
     herdrBin: opts.herdrBin,
     herdrSession: requestedSession,
     herdrPane: opts.herdrPane,
@@ -622,14 +650,15 @@ export async function runHerdrMode(ctx) {
     platform,
     spawnImpl,
   });
-  if (!target.ok) return handleMissingHerdrPane(ctx, target.reason);
+  const resolved = await resolveOrWakeHerdrTarget(ctx, initialTarget, requestedSession);
+  if (!resolved.ok) return resolved.result;
 
-  const paneId = target.pane.pane_id;
-  const herdrSession = resolvePreferredSession(target.herdrSession, requestedSession);
+  const paneId = resolved.target.pane.pane_id;
+  const herdrSession = resolvePreferredSession(resolved.target.herdrSession, requestedSession);
   const { isFyi, autonomous, promptText } = resolveHerdrPromptSpec(opts, config, batch);
   const cmd = { ...buildHerdrCommand({ opts, paneId, promptText, herdrSession, isFyi }), autonomous };
   if (opts.dryRun) return buildHerdrDryRunResult(ctx, paneId, cmd, herdrSession);
-  return executeHerdrDelivery(ctx, paneId, herdrSession, cmd);
+  return executeHerdrDelivery({ ctx, paneId, herdrSession, cmd, autostartMeta: resolved.autostartMeta });
 }
 
 function resolveDispatchWorktree(ctx) {

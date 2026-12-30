@@ -5,14 +5,22 @@
 
 export {
   collectWorkspaceCandidates,
+  DEFAULT_BOOT_RESUME_MODE,
   DEFAULT_CONVERSATION_MODEL,
   DEFAULT_CONVERSATION_TAGS,
   inferWorkspaceSurface,
   listConfiguredWorkspaces,
   loadAgentMailConfig,
   matchGlobalWorkspaceEntry,
+  normalizeBootResumeMode,
+  normalizeBootTier,
+  normalizeHerdrAgentKind,
+  normalizeOptionalCommandPath,
   normalizeSurface,
   resolveGitWorktreeParent,
+  VALID_BOOT_RESUME_MODES,
+  VALID_BOOT_TIERS,
+  VALID_HERDR_AGENT_KINDS,
   VALID_SURFACES,
 } from "./mail-config.mjs";
 export {

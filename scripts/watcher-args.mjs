@@ -9,6 +9,9 @@ export const DEFAULT_DISPATCH_COOLDOWN_MS = 300_000;
 export const DEFAULT_DISPATCH_MAX_PER_HOUR = 6;
 export const DEFAULT_DISPATCH_TIMEOUT_MS = 180_000;
 export const MAX_DISPATCH_TIMEOUT_MS = 2_700_000; // 45 minutes
+export const DEFAULT_HERDR_AUTOSTART_COOLDOWN_MS = 120_000;
+export const DEFAULT_HERDR_AUTOSTART_TIMEOUT_MS = 45_000;
+export const MAX_HERDR_AUTOSTART_TIMEOUT_MS = 180_000;
 export const MAX_DISPATCH_IDS = 10;
 export const MAX_SEEN_IDS = 500;
 export const LOCK_STALE_MS = 10 * 60 * 1_000;
@@ -54,6 +57,11 @@ function createDefaultWatcherOpts() {
     herdrSubmit: false,
     herdrFyiSubmit: false,
     herdrFallbackNotify: false,
+    herdrAutostart: false,
+    herdrAutostartCmd: "",
+    herdrAutostartCooldownMs: DEFAULT_HERDR_AUTOSTART_COOLDOWN_MS,
+    herdrAutostartTimeoutMs: DEFAULT_HERDR_AUTOSTART_TIMEOUT_MS,
+    herdrAutostartManual: false,
     conversationCreate: false,
     conversationAnnotate: false,
     conversationFallbackNotify: false,
@@ -124,6 +132,12 @@ const BOOL_FLAG_SETTERS = {
   "--herdr-fallback-notify": (o) => {
     o.herdrFallbackNotify = true;
   },
+  "--herdr-autostart": (o) => {
+    o.herdrAutostart = true;
+  },
+  "--herdr-autostart-manual": (o) => {
+    o.herdrAutostartManual = true;
+  },
   "--conversation-create": (o) => {
     o.conversationCreate = true;
   },
@@ -176,6 +190,12 @@ function setOmpOnlyMcpOpt(o, val) {
   else if (OMP_ONLY_MCP_RE.test(trimmed)) o.ompOnlyMcp = trimmed;
 }
 
+function setHerdrAutostartCmdOpt(o, val) {
+  const clean = String(val ?? "").trim();
+  if (!clean || clean.length > 512) return;
+  if (!/[\r\n\0]/.test(clean)) o.herdrAutostartCmd = clean;
+}
+
 const VALUE_FLAG_SETTERS = {
   "--cwd": (o, v) => {
     o.cwd = v;
@@ -216,6 +236,18 @@ const VALUE_FLAG_SETTERS = {
   },
   "--herdr-pane": (o, v) => {
     o.herdrPane = v.trim();
+  },
+  "--herdr-autostart-cmd": setHerdrAutostartCmdOpt,
+  "--herdr-autostart-cooldown-ms": (o, v) => {
+    o.herdrAutostartCooldownMs = parsePositiveInt(v, DEFAULT_HERDR_AUTOSTART_COOLDOWN_MS, 0, 86_400_000);
+  },
+  "--herdr-autostart-timeout-ms": (o, v) => {
+    o.herdrAutostartTimeoutMs = parsePositiveInt(
+      v,
+      DEFAULT_HERDR_AUTOSTART_TIMEOUT_MS,
+      5_000,
+      MAX_HERDR_AUTOSTART_TIMEOUT_MS,
+    );
   },
   "--timeout-ms": (o, v) => {
     o.timeoutMs = parsePositiveInt(v, DEFAULT_WATCHER_TIMEOUT_MS, 200, 30_000);
@@ -364,7 +396,7 @@ export function isFyiOnlyBatch(messages) {
   });
 }
 
-function isActionableOrderMessage(msg) {
+export function isActionableOrderMessage(msg) {
   if (isFyiOnlyBatch([msg])) return false;
   return !NON_ORDER_SUBJECT_PREFIX_RE.test(String(msg?.subject || ""));
 }
@@ -461,6 +493,11 @@ export function printWatcherHelp() {
       "  --herdr-submit                 In herdr mode, submit via herdr agent prompt",
       "  --herdr-fyi-submit             With --herdr-submit, also deliver normal non-ACK peer replies as DO-NOT-REPLY FYI",
       "  --herdr-fallback-notify        In herdr mode, fall back to notify if no idle pane",
+      "  --herdr-autostart              On stopped cli-herdr sessions, wake session on authorized actionable [GO] mail",
+      "  --herdr-autostart-cmd <bin>    Optional trusted external launcher invoked shell:false with [session, --stagger, 0]",
+      "  --herdr-autostart-cooldown-ms <ms> Per-workspace autostart cooldown in ms (default: 120000)",
+      "  --herdr-autostart-timeout-ms <ms>  Autostart readiness timeout up to 180000 ms (default: 45000)",
+      "  --herdr-autostart-manual       Explicitly allow autostarting workspaces marked bootTier=manual",
       "  --conversation-stage           In conversation mode, preview without creating (default)",
       "  --conversation-create          In conversation mode, create via ConversationService",
       "  --conversation-annotate        Star + tag needs-attention on anchor for [BLOCKED]/high-ACK",
