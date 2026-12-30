@@ -18,6 +18,7 @@ import {
   fetchInbox,
   loadAgentMailConfig,
   readJsonFileStatus,
+  redactSecretsSingleLine,
   resolveDataDirs,
 } from "./mail-lib.mjs";
 import { isPlainObject } from "./mail-runtime.mjs";
@@ -236,9 +237,28 @@ async function executeWatcherLocked(ctx) {
   const inboxRes = await fetchInbox(ctx.config, {
     limit: ctx.opts.limit,
     includeBodies: false,
+    timeoutMs: ctx.opts.timeoutMs || DEFAULT_WATCHER_TIMEOUT_MS,
     fetchImpl: ctx.deps.fetchImpl,
+    sessionCache: ctx.deps.sessionCache,
+    retryBudget: ctx.deps.retryBudget,
+    maxRetries: ctx.deps.maxRetries,
+    retryBaseMs: ctx.deps.retryBaseMs,
+    sleepImpl: ctx.deps.sleepImpl,
+    rng: ctx.deps.rng,
   });
-  if (!inboxRes.ok) return { silent: true, status: "fetch_failed", error: inboxRes.error, exitCode: 0 };
+  if (!inboxRes.ok) {
+    return {
+      silent: true,
+      status: "fetch_failed",
+      error: inboxRes.error,
+      stderrDiagnostic: {
+        event: "agent_mail_watcher_fetch_failed",
+        agent: ctx.config.agent,
+        error: redactSecretsSingleLine(inboxRes.error || "fetch_failed", 200),
+      },
+      exitCode: 0,
+    };
+  }
 
   const effectiveMode = resolveEffectiveWatcherMode(ctx.opts, ctx.config);
   const resolvedOpts = { ...ctx.opts, mode: effectiveMode };
@@ -279,11 +299,24 @@ export async function runWatcherOnce(opts, env = process.env, deps = {}) {
 
   const lock = acquireLock(lockPath, now, staleMs);
   if (!lock.acquired) return { silent: true, status: "locked", exitCode: 0 };
+  const lockFence = { lockPath, token: lock.token, gen: lock.gen };
 
   try {
-    return await executeWatcherLocked({ opts, env, deps, cwd, platform, config, now, watcherDir, key, statePath });
+    return await executeWatcherLocked({
+      opts,
+      env,
+      deps,
+      cwd,
+      platform,
+      config,
+      now,
+      watcherDir,
+      key,
+      statePath,
+      lockFence,
+    });
   } finally {
-    releaseLock(lockPath, lock.token);
+    releaseLock(lockPath, lock.token, lock.gen);
   }
 }
 
@@ -295,6 +328,9 @@ export async function runCli(argv = process.argv.slice(2)) {
     return 0;
   }
   const result = await runWatcherOnce(opts, process.env);
+  if (result.stderrDiagnostic) {
+    process.stderr.write(`${JSON.stringify(result.stderrDiagnostic)}\n`);
+  }
   if (!result.silent && result.output) {
     process.stdout.write(`${JSON.stringify(result.output)}\n`);
   }

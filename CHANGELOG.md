@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.7.0
+
+- **Burst resilience, single-flight MCP session pooling, and timeout propagation (`scripts/mail-rpc.mjs`, `scripts/conv-status.mjs`, `scripts/mail-watcher.mjs`):**
+  - Added single-flight `Mcp-Session-Id` caching (`createMcpSessionCache`), zero-dependency bounded async concurrency (`runBoundedPool`, default `4`, configurable via `--max-concurrency 1..16`), and Full Jitter exponential backoff with a process-wide token-bucket retry budget (`createRetryBudget`) on idempotent transient `408`/`429`/`5xx`/timeout failures.
+  - Fixed `fetchInbox` dropping caller `opts.timeoutMs`, scaled MCP handshake sub-budgets proportionally instead of fixed `700ms`/`300ms`, prevented `conv-status.mjs` and `mail-watcher.mjs` from inheriting a `1500ms` hook timeout, surfaced structured `mail_error` on failing `conv-status.mjs` JSON rows, and emitted redacted JSON `stderr` diagnostics on `mail-watcher.mjs` `fetch_failed`.
+- **Monotonic generation CAS lock fencing & parity (`scripts/watcher-state.mjs`, `scripts/mail-runtime.mjs`, `scripts/mail-format.mjs`, `biome.json`):**
+  - Added monotonic generation fencing (`<lock>.gen`, `verifyLockOwnership`) on stale lock reclamation and `saveWatcherState` (`schemaVersion: 1`).
+  - Aligned `decision.json` `timeoutMs` lower bound (`300..30000`), aligned `REDACT_PATTERNS` (`AKIA`/`ASIA`, `TYPESAFE_API_KEY`), and enabled Biome VCS ignore + `!!**/.repowise`.
+
 ## 1.6.6
 
 - **`oh-my-pi` (`omp`) Herdr busy-detection, RSS telemetry, and recycle support (`scripts/cli-surface.mjs`, `scripts/watcher-modes.mjs`, `scripts/conv-status.mjs`, `scripts/conv-recycle.mjs`):**

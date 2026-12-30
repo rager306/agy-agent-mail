@@ -13,6 +13,52 @@ import {
 } from "./mail-runtime.mjs";
 
 const HANDSHAKE_HTTP_CODES = new Set([400, 404, 406]);
+const TRANSIENT_HTTP_CODES = new Set([408, 429, 500, 502, 503, 504]);
+const DEFAULT_RETRY_BASE_MS = 150;
+const DEFAULT_RETRY_CAP_MS = 1_200;
+
+export function createMcpSessionCache() {
+  return { sessions: new Map(), inflight: new Map() };
+}
+
+const DEFAULT_SESSION_CACHE = createMcpSessionCache();
+
+export function createRetryBudget(opts = {}) {
+  const maxTokens = clampInt(opts.maxTokens, 10, 2, 100);
+  const retryCost = clampInt(opts.retryCost, 2, 1, maxTokens);
+  const successCredit = clampInt(opts.successCredit, 1, 1, maxTokens);
+  let tokens = maxTokens;
+  return {
+    consume() {
+      if (tokens < retryCost) return false;
+      tokens -= retryCost;
+      return true;
+    },
+    credit() {
+      tokens = Math.min(maxTokens, tokens + successCredit);
+    },
+    remaining() {
+      return tokens;
+    },
+  };
+}
+
+export async function runBoundedPool(items, maxConcurrency, workerFn) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+  const limit = Math.max(1, Math.min(16, Math.trunc(Number(maxConcurrency) || 4), list.length));
+  const results = new Array(list.length);
+  let cursor = 0;
+  const runWorker = async () => {
+    while (cursor < list.length) {
+      const idx = cursor;
+      cursor += 1;
+      results[idx] = await workerFn(list[idx], idx);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, runWorker));
+  return results;
+}
 
 function looksLikeSseResponse(clean, contentType) {
   if (
@@ -180,7 +226,7 @@ async function sendBestEffortInitialized(ctx, sessionHeaders) {
       url: ctx.serverUrl,
       body: { jsonrpc: "2.0", method: "notifications/initialized", params: {} },
       headers: sessionHeaders,
-      timeoutMs: Math.min(remNotif, 300),
+      timeoutMs: Math.min(remNotif, 500),
       fetchImpl: ctx.fetchImpl,
     });
   } catch {
@@ -192,47 +238,113 @@ function buildSessionHeaders(baseHeaders, sessionId) {
   return sessionId ? { ...baseHeaders, "Mcp-Session-Id": sessionId } : { ...baseHeaders };
 }
 
+function computeInitTimeoutMs(ctx, remInit) {
+  const scaled = Math.max(700, Math.floor(ctx.totalTimeoutMs * 0.4));
+  return Math.min(remInit, scaled);
+}
+
 async function initializeMcpSession(ctx) {
   const remInit = ctx.deadline - Date.now();
-  if (remInit <= 200) return { ok: false, error: "timeout_before_initialize" };
+  if (remInit <= 200) return { ok: false, error: "timeout_before_initialize", retryable: true };
   const initRes = await postJsonRpc({
     url: ctx.serverUrl,
     body: buildInitializeBody(),
     headers: ctx.baseHeaders,
-    timeoutMs: Math.min(remInit, 700),
+    timeoutMs: computeInitTimeoutMs(ctx, remInit),
     fetchImpl: ctx.fetchImpl,
   });
   if (!initRes.ok || initRes.rpc?.error) {
-    return { ok: false, error: formatRpcError(initRes.rpc, `initialize_http_${initRes.status}`) };
+    return {
+      ok: false,
+      error: formatRpcError(initRes.rpc, `initialize_http_${initRes.status}`),
+      httpStatus: initRes.status,
+      retryable: TRANSIENT_HTTP_CODES.has(initRes.status),
+    };
   }
-  return { ok: true, sessionHeaders: buildSessionHeaders(ctx.baseHeaders, initRes.sessionId) };
+  return {
+    ok: true,
+    sessionId: initRes.sessionId,
+    sessionHeaders: buildSessionHeaders(ctx.baseHeaders, initRes.sessionId),
+  };
+}
+
+async function runSingleHandshake(ctx) {
+  const init = await initializeMcpSession(ctx);
+  if (!init.ok) return init;
+  await sendBestEffortInitialized(ctx, init.sessionHeaders);
+  if (ctx.sessionCache && init.sessionId) ctx.sessionCache.sessions.set(ctx.serverUrl, init.sessionId);
+  return init;
+}
+
+async function acquireMcpSessionSingleFlight(ctx) {
+  const cache = ctx.sessionCache;
+  if (!cache) return runSingleHandshake(ctx);
+  const existing = cache.inflight.get(ctx.serverUrl);
+  if (existing) return existing;
+  const promise = runSingleHandshake(ctx).finally(() => {
+    cache.inflight.delete(ctx.serverUrl);
+  });
+  cache.inflight.set(ctx.serverUrl, promise);
+  return promise;
 }
 
 function buildToolCallBody(toolName, toolArgs) {
   return { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: toolName, arguments: toolArgs } };
 }
 
+function resolveSessionCacheOpt(opts) {
+  if (opts.sessionCache === null) return null;
+  return opts.sessionCache || DEFAULT_SESSION_CACHE;
+}
+
 function buildMcpCallContext(config, serverUrl, opts, fetchImpl) {
-  const totalTimeoutMs = clampInt(opts.timeoutMs ?? config.timeoutMs, DEFAULT_HOOK_TIMEOUT_MS, 200, 10_000);
-  return { serverUrl, baseHeaders: buildRpcHeaders(config), deadline: Date.now() + totalTimeoutMs, fetchImpl };
+  const totalTimeoutMs = clampInt(opts.timeoutMs ?? config.timeoutMs, DEFAULT_HOOK_TIMEOUT_MS, 200, 30_000);
+  return {
+    serverUrl,
+    baseHeaders: buildRpcHeaders(config),
+    totalTimeoutMs,
+    deadline: Date.now() + totalTimeoutMs,
+    fetchImpl,
+    sessionCache: resolveSessionCacheOpt(opts),
+    retryBudget: opts.retryBudget || null,
+    maxRetries: clampInt(opts.maxRetries, 0, 0, 3),
+    retryBaseMs: clampInt(opts.retryBaseMs, DEFAULT_RETRY_BASE_MS, 10, 2_000),
+    sleepImpl: typeof opts.sleepImpl === "function" ? opts.sleepImpl : sleepAsync,
+    rng: typeof opts.rng === "function" ? opts.rng : Math.random,
+  };
+}
+
+function sleepAsync(ms) {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
+}
+
+function buildHttpFailOutcome(res, prefix) {
+  return {
+    ok: false,
+    error: formatRpcError(res.rpc, `${prefix}_${res.status}`),
+    httpStatus: res.status,
+    retryable: TRANSIENT_HTTP_CODES.has(res.status),
+  };
 }
 
 async function retryAfterSessionHandshake(ctx, callBody) {
-  const init = await initializeMcpSession(ctx);
+  const init = await acquireMcpSessionSingleFlight(ctx);
   if (!init.ok) return init;
-  await sendBestEffortInitialized(ctx, init.sessionHeaders);
 
   const remRetry = ctx.deadline - Date.now();
-  if (remRetry <= 100) return { ok: false, error: "timeout_before_retry" };
+  if (remRetry <= 100) return { ok: false, error: "timeout_before_retry", retryable: true };
+  const headers = buildSessionHeaders(ctx.baseHeaders, init.sessionId);
   const retry = await postJsonRpc({
     url: ctx.serverUrl,
     body: { ...callBody, id: 2 },
-    headers: init.sessionHeaders,
+    headers,
     timeoutMs: remRetry,
     fetchImpl: ctx.fetchImpl,
   });
-  if (isRpcCallSuccess(retry)) return { ok: true, rpc: retry.rpc };
-  return { ok: false, error: formatRpcError(retry.rpc, `retry_http_${retry.status}`) };
+  return isRpcCallSuccess(retry) ? { ok: true, rpc: retry.rpc } : buildHttpFailOutcome(retry, "retry_http");
 }
 
 function buildRpcHeaders(config) {
@@ -245,21 +357,69 @@ function formatThrownError(err) {
   return String(err?.name === "AbortError" ? "timeout" : err?.message || err);
 }
 
-async function executeMcpCallWithFallback(ctx, callBody) {
+function readCachedSessionId(ctx) {
+  return ctx.sessionCache?.sessions.get(ctx.serverUrl) || "";
+}
+
+function invalidateCachedSession(ctx, usedSessionId) {
+  if (!ctx.sessionCache || !usedSessionId) return;
+  if (ctx.sessionCache.sessions.get(ctx.serverUrl) === usedSessionId) {
+    ctx.sessionCache.sessions.delete(ctx.serverUrl);
+  }
+}
+
+async function executeSingleAttempt(ctx, callBody) {
   const rem1 = ctx.deadline - Date.now();
-  if (rem1 <= 50) return { ok: false, error: "timeout" };
+  if (rem1 <= 50) return { ok: false, error: "timeout", retryable: true };
+  const cachedSid = readCachedSessionId(ctx);
   const first = await postJsonRpc({
     url: ctx.serverUrl,
     body: callBody,
-    headers: ctx.baseHeaders,
+    headers: buildSessionHeaders(ctx.baseHeaders, cachedSid),
     timeoutMs: rem1,
     fetchImpl: ctx.fetchImpl,
   });
   if (isRpcCallSuccess(first)) return { ok: true, rpc: first.rpc };
-  if (!needsSessionHandshake(first.status, first.rpc)) {
-    return { ok: false, error: formatRpcError(first.rpc, `http_${first.status}`) };
-  }
+  if (!needsSessionHandshake(first.status, first.rpc)) return buildHttpFailOutcome(first, "http");
+  invalidateCachedSession(ctx, cachedSid);
   return retryAfterSessionHandshake(ctx, callBody);
+}
+
+function computeJitterDelayMs(ctx, attempt) {
+  const ceiling = Math.min(DEFAULT_RETRY_CAP_MS, ctx.retryBaseMs * 2 ** attempt);
+  const remaining = ctx.deadline - Date.now() - 250;
+  if (remaining <= 0) return -1;
+  return Math.min(remaining, Math.floor(ctx.rng() * ceiling));
+}
+
+function canRetryFailure(ctx, outcome, attempt) {
+  if (!outcome.retryable || attempt >= ctx.maxRetries) return false;
+  if (ctx.retryBudget && !ctx.retryBudget.consume()) return false;
+  return true;
+}
+
+async function runAttemptSafe(ctx, callBody) {
+  try {
+    return await executeSingleAttempt(ctx, callBody);
+  } catch (err) {
+    return { ok: false, error: formatThrownError(err), retryable: true };
+  }
+}
+
+async function executeMcpCallWithRetries(ctx, callBody) {
+  let lastOutcome = { ok: false, error: "timeout", retryable: true };
+  for (let attempt = 0; attempt <= ctx.maxRetries; attempt += 1) {
+    lastOutcome = await runAttemptSafe(ctx, callBody);
+    if (lastOutcome.ok) {
+      ctx.retryBudget?.credit();
+      return { ...lastOutcome, attempts: attempt + 1 };
+    }
+    if (!canRetryFailure(ctx, lastOutcome, attempt)) return { ...lastOutcome, attempts: attempt + 1 };
+    const delayMs = computeJitterDelayMs(ctx, attempt);
+    if (delayMs < 0) return { ...lastOutcome, attempts: attempt + 1 };
+    if (delayMs > 0) await ctx.sleepImpl(delayMs);
+  }
+  return lastOutcome;
 }
 
 export async function callMcpTool(config, toolName, toolArgs, opts = {}) {
@@ -268,11 +428,7 @@ export async function callMcpTool(config, toolName, toolArgs, opts = {}) {
   const serverUrl = parseHttpUrl(config?.serverUrl);
   if (!serverUrl || !toolName) return { ok: false, error: "incomplete_config" };
   const ctx = buildMcpCallContext(config, serverUrl, opts, fetchImpl);
-  try {
-    return await executeMcpCallWithFallback(ctx, buildToolCallBody(toolName, toolArgs));
-  } catch (err) {
-    return { ok: false, error: formatThrownError(err) };
-  }
+  return executeMcpCallWithRetries(ctx, buildToolCallBody(toolName, toolArgs));
 }
 
 function hasCompleteMailConfig(config) {
@@ -292,10 +448,23 @@ function buildFetchInboxArgs(config, opts) {
   return args;
 }
 
+function resolveFetchInboxRetries(config, opts) {
+  if (opts.maxRetries !== undefined) return clampInt(opts.maxRetries, 0, 0, 3);
+  const effTimeout = clampInt(opts.timeoutMs ?? config.timeoutMs, DEFAULT_HOOK_TIMEOUT_MS, 200, 30_000);
+  return effTimeout > DEFAULT_HOOK_TIMEOUT_MS ? 2 : 0;
+}
+
 export async function fetchInbox(config, opts = {}) {
   if (!hasCompleteMailConfig(config)) return { ok: false, error: "incomplete_config" };
   const call = await callMcpTool(config, "fetch_inbox", buildFetchInboxArgs(config, opts), {
     fetchImpl: opts.fetchImpl,
+    timeoutMs: opts.timeoutMs,
+    sessionCache: opts.sessionCache,
+    retryBudget: opts.retryBudget,
+    maxRetries: resolveFetchInboxRetries(config, opts),
+    retryBaseMs: opts.retryBaseMs,
+    sleepImpl: opts.sleepImpl,
+    rng: opts.rng,
   });
   if (!call.ok) return call;
   const messages = extractInboxMessages(call.rpc);
