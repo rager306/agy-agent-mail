@@ -30,10 +30,13 @@ export {
 } from "./mail-format.mjs";
 export {
   callMcpTool,
+  createMcpSessionCache,
+  createRetryBudget,
   extractInboxMessages,
   fetchInbox,
   parseMcpHttpResponse,
   replyMessage,
+  runBoundedPool,
   sendMessage,
 } from "./mail-rpc.mjs";
 export {

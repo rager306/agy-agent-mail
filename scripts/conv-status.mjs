@@ -28,12 +28,15 @@ import { DEFAULT_RECYCLE_MIN_RSS_MIB, executeHerdrRecycle, VALID_RESUME_MODES } 
 import {
   attachStdoutEpipeHandler,
   classifyInbox,
+  createMcpSessionCache,
+  createRetryBudget,
   DEFAULT_WATCHER_TIMEOUT_MS,
   fetchInbox,
   listConfiguredWorkspaces,
   loadAgentMailConfig,
   normalizeSurface,
   normalizeWorkspacePath,
+  runBoundedPool,
   sanitizeSingleLine,
   VALID_SURFACES,
 } from "./mail-lib.mjs";
@@ -51,6 +54,8 @@ const TABLE_COLUMNS = [
   { key: "mail_unread", label: "mail_unread", max: 11 },
   { key: "mail_unacked", label: "mail_unacked", max: 12 },
 ];
+
+const DEFAULT_MAX_INBOX_CONCURRENCY = 4;
 
 function createDefaultStatusOpts() {
   return {
@@ -79,6 +84,7 @@ function createDefaultStatusOpts() {
     requireTag: "",
     allowDefaultProject: false,
     timeoutMs: DEFAULT_WATCHER_TIMEOUT_MS,
+    maxConcurrency: DEFAULT_MAX_INBOX_CONCURRENCY,
     rssWarnMiB: null,
     minRssMiB: null,
     resumeMode: "continue",
@@ -117,6 +123,12 @@ function parseRssMiB(raw, fallback) {
   const n = Number.parseInt(String(raw ?? "").trim(), 10);
   if (!Number.isFinite(n) || n < 0) return fallback;
   return Math.min(65_536, n);
+}
+
+function parseMaxConcurrency(raw, fallback) {
+  const n = Number.parseInt(String(raw ?? "").trim(), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return n >= 1 && n <= 16 ? n : fallback;
 }
 
 const BOOL_SETTERS = {
@@ -225,6 +237,9 @@ const VALUE_SETTERS = {
   },
   "--timeout-ms": (o, v) => {
     o.timeoutMs = parseTimeoutMs(v, o.timeoutMs);
+  },
+  "--max-concurrency": (o, v) => {
+    o.maxConcurrency = parseMaxConcurrency(v, o.maxConcurrency);
   },
   "--rss-warn-mib": (o, v) => {
     o.rssWarnMiB = parseRssMiB(v, DEFAULT_RSS_WARN_MIB);
@@ -350,23 +365,41 @@ function buildInboxKey(config) {
   return `${config.serverUrl}|${config.hubProject}|${config.agent}`;
 }
 
-async function fetchOneInboxSummary(cfg, fetchImpl) {
-  const res = await fetchInbox(cfg, { limit: 25, includeBodies: false, fetchImpl });
+async function fetchOneInboxSummary(cfg, fetchOpts) {
+  const res = await fetchInbox(cfg, {
+    limit: 25,
+    includeBodies: false,
+    timeoutMs: fetchOpts.timeoutMs,
+    fetchImpl: fetchOpts.fetchImpl,
+    sessionCache: fetchOpts.sessionCache,
+    retryBudget: fetchOpts.retryBudget,
+    maxRetries: fetchOpts.maxRetries,
+    retryBaseMs: fetchOpts.retryBaseMs,
+    sleepImpl: fetchOpts.sleepImpl,
+    rng: fetchOpts.rng,
+  });
   if (!res.ok) return { ok: false, error: res.error };
   const classified = classifyInbox(res.messages);
   return { ok: true, unread: classified.unread.length, unacked: classified.unacked.length };
 }
 
-async function fetchDeduplicatedInboxes(workspaces, fetchImpl) {
+async function fetchDeduplicatedInboxes(workspaces, fetchOpts) {
   const unique = new Map();
   for (const ws of workspaces) {
     if (ws.config.configured) unique.set(buildInboxKey(ws.config), ws.config);
   }
   const results = new Map();
-  await Promise.all(
-    [...unique.entries()].map(async ([key, cfg]) => {
-      results.set(key, await fetchOneInboxSummary(cfg, fetchImpl));
-    }),
+  const sharedOpts = {
+    ...fetchOpts,
+    sessionCache: fetchOpts.sessionCache ?? createMcpSessionCache(),
+    retryBudget: fetchOpts.retryBudget ?? createRetryBudget(),
+  };
+  await runBoundedPool(
+    [...unique.entries()],
+    fetchOpts.maxConcurrency ?? DEFAULT_MAX_INBOX_CONCURRENCY,
+    async ([key, cfg]) => {
+      results.set(key, await fetchOneInboxSummary(cfg, sharedOpts));
+    },
   );
   return results;
 }
@@ -588,21 +621,30 @@ function resolveSurfaceCells(ws, surface, probes, platform) {
   return buildCliDispatchCells(ws.config, probes);
 }
 
+function attachMailErrorIfFailed(row, mail) {
+  if (!mail || mail.ok) return row;
+  if (mail.error) row.mail_error = mail.error;
+  return row;
+}
+
 function buildStatusRow(params) {
   const { ws, inboxMap, probes, platform } = params;
   const { workspaceKey, config } = ws;
   const surface = config.surface || "cli-dispatch";
   const mail = config.configured ? inboxMap.get(buildInboxKey(config)) : null;
   const cells = resolveSurfaceCells(ws, surface, probes, platform);
-  return {
-    workspace: workspaceKey,
-    agent: config.agent || "-",
-    surface,
-    projectId: config.conversationProjectId || "-",
-    ...cells,
-    mail_unread: formatMailCount(mail, "unread"),
-    mail_unacked: formatMailCount(mail, "unacked"),
-  };
+  return attachMailErrorIfFailed(
+    {
+      workspace: workspaceKey,
+      agent: config.agent || "-",
+      surface,
+      projectId: config.conversationProjectId || "-",
+      ...cells,
+      mail_unread: formatMailCount(mail, "unread"),
+      mail_unacked: formatMailCount(mail, "unacked"),
+    },
+    mail,
+  );
 }
 
 function truncateCell(val, max) {
@@ -696,8 +738,19 @@ export async function runStatusCommand(opts, env = process.env, deps = {}) {
   const lsEnv = resolveConversationEnv(convOpts);
   const needsLsFetch = req.ideWorkspaces.length > 0 && lsEnv.ok;
 
+  const inboxFetchOpts = {
+    fetchImpl: deps.fetchImpl,
+    timeoutMs: opts.timeoutMs,
+    maxConcurrency: opts.maxConcurrency,
+    sessionCache: deps.sessionCache,
+    retryBudget: deps.retryBudget,
+    maxRetries: deps.maxRetries,
+    retryBaseMs: deps.retryBaseMs,
+    sleepImpl: deps.sleepImpl,
+    rng: deps.rng,
+  };
   const [inboxMap, lsData] = await Promise.all([
-    fetchDeduplicatedInboxes(workspaces, deps.fetchImpl),
+    fetchDeduplicatedInboxes(workspaces, inboxFetchOpts),
     needsLsFetch ? fetchProjectConversationBuckets(convOpts, req.ideWorkspaces) : Promise.resolve(null),
   ]);
 

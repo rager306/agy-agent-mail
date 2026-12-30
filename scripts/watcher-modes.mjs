@@ -302,11 +302,16 @@ function buildInjectionEvent(ctx, blockedSummaries, triageSummary, dryRun) {
 
 function persistSeenIdsIfLive(ctx, nextSeen) {
   if (ctx.opts.dryRun) return;
-  saveWatcherState(ctx.statePath, ctx.prev, {
-    seenIds: nextSeen,
-    dispatchHistory: ctx.prevDispatches,
-    lastPollTs: ctx.now,
-  });
+  saveWatcherState(
+    ctx.statePath,
+    ctx.prev,
+    {
+      seenIds: nextSeen,
+      dispatchHistory: ctx.prevDispatches,
+      lastPollTs: ctx.now,
+    },
+    ctx.lockFence || null,
+  );
 }
 
 function buildTriagedIgnoredResult(ctx, ignored, triageSummary) {
@@ -516,7 +521,7 @@ function persistAndBuildHerdrSuccess({ ctx, paneId, action, autonomous = false, 
   const nextHistory = isSubmit ? [...ctx.prevDispatches, ctx.now] : ctx.prevDispatches;
   const patch = { seenIds: ctx.nextSeen, dispatchHistory: nextHistory, lastPollTs: ctx.now };
   if (isSubmit) patch.lastDispatchTs = ctx.now;
-  saveWatcherState(ctx.statePath, ctx.prev, patch);
+  saveWatcherState(ctx.statePath, ctx.prev, patch, ctx.lockFence || null);
   const meta = HERDR_SUCCESS_META[action] || HERDR_SUCCESS_META.stage;
   const output = {
     event: meta.event,
@@ -763,12 +768,17 @@ function resolveDispatchPreconditions(ctx) {
 }
 
 function persistDispatchStateBeforeExec(ctx) {
-  saveWatcherState(ctx.statePath, ctx.prev, {
-    seenIds: ctx.nextSeen,
-    dispatchHistory: [...ctx.prevDispatches, ctx.now],
-    lastPollTs: ctx.now,
-    lastDispatchTs: ctx.now,
-  });
+  saveWatcherState(
+    ctx.statePath,
+    ctx.prev,
+    {
+      seenIds: ctx.nextSeen,
+      dispatchHistory: [...ctx.prevDispatches, ctx.now],
+      lastPollTs: ctx.now,
+      lastDispatchTs: ctx.now,
+    },
+    ctx.lockFence || null,
+  );
 }
 
 function buildDispatchReturn(failed, output) {

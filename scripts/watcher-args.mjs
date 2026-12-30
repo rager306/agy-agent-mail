@@ -3,7 +3,7 @@
  * builders, and message summarization for `mail-watcher.mjs`.
  */
 
-import { sanitizeSingleLine } from "./mail-lib.mjs";
+import { DEFAULT_WATCHER_TIMEOUT_MS, sanitizeSingleLine } from "./mail-lib.mjs";
 
 export const DEFAULT_DISPATCH_COOLDOWN_MS = 300_000;
 export const DEFAULT_DISPATCH_MAX_PER_HOUR = 6;
@@ -73,6 +73,7 @@ function createDefaultWatcherOpts() {
     cooldownMs: DEFAULT_DISPATCH_COOLDOWN_MS,
     maxPerHour: DEFAULT_DISPATCH_MAX_PER_HOUR,
     dispatchTimeoutMs: DEFAULT_DISPATCH_TIMEOUT_MS,
+    timeoutMs: DEFAULT_WATCHER_TIMEOUT_MS,
     limit: 20,
     decisionTriage: null,
     dryRun: false,
@@ -215,6 +216,9 @@ const VALUE_FLAG_SETTERS = {
   },
   "--herdr-pane": (o, v) => {
     o.herdrPane = v.trim();
+  },
+  "--timeout-ms": (o, v) => {
+    o.timeoutMs = parsePositiveInt(v, DEFAULT_WATCHER_TIMEOUT_MS, 200, 30_000);
   },
   "--conversation-model": (o, v) => {
     const val = String(v).trim();

@@ -23,8 +23,12 @@ export function execSyncSafe(spawnImpl, spec) {
   });
 }
 
-export function saveWatcherState(statePath, prev, patch) {
-  writeFileAtomic(statePath, `${JSON.stringify({ ...prev, ...patch }, null, 2)}\n`);
+export function saveWatcherState(statePath, prev, patch, lockFence = null) {
+  if (lockFence && !verifyLockOwnership(lockFence.lockPath, lockFence.token, lockFence.gen)) {
+    return false;
+  }
+  writeFileAtomic(statePath, `${JSON.stringify({ schemaVersion: 1, ...prev, ...patch }, null, 2)}\n`);
+  return true;
 }
 
 export function watcherKey(config, cwd, platform = process.platform) {
@@ -79,33 +83,85 @@ function removeStaleLock(lockPath) {
   }
 }
 
+function readLockGeneration(genPath) {
+  try {
+    const raw = fs.readFileSync(genPath, "utf8").trim();
+    const n = Number.parseInt(raw, 10);
+    return Number.isInteger(n) && n >= 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function nextLockGeneration(lockPath) {
+  const genPath = `${lockPath}.gen`;
+  const next = readLockGeneration(genPath) + 1;
+  try {
+    writeFileAtomic(genPath, `${next}\n`);
+  } catch {
+    // fail open with incremented in-memory gen
+  }
+  return next;
+}
+
+function readExistingLockValue(lockPath) {
+  const existing = readJsonFileStatus(lockPath);
+  return existing.status === "ok" && isPlainObject(existing.value) ? existing.value : null;
+}
+
+function isSameLockRecord(a, b) {
+  if (!a || !b) return !a && !b;
+  return a.pid === b.pid && a.token === b.token && a.gen === b.gen;
+}
+
+function removeStaleLockIfUnchanged(lockPath, staleSnapshot) {
+  const current = readExistingLockValue(lockPath);
+  if (!isSameLockRecord(current, staleSnapshot)) return false;
+  return removeStaleLock(lockPath);
+}
+
+export function verifyLockOwnership(lockPath, token, gen = null) {
+  if (!lockPath || !token) return true;
+  const existing = readExistingLockValue(lockPath);
+  if (!existing) return false;
+  if (Number(existing.pid) !== process.pid || existing.token !== token) return false;
+  if (gen !== null && existing.gen !== undefined) return Number(existing.gen) === Number(gen);
+  return true;
+}
+
 export function acquireLock(lockPath, nowMs = Date.now(), staleMs = LOCK_STALE_MS) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const token = crypto.randomBytes(8).toString("hex");
-  const payload = `${JSON.stringify({ pid: process.pid, token, startedAt: nowMs })}\n`;
+  const gen = nextLockGeneration(lockPath);
+  const payload = `${JSON.stringify({ pid: process.pid, token, gen, startedAt: nowMs })}\n`;
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       writeExclusiveLock(lockPath, payload);
-      return { acquired: true, token };
+      return verifyLockOwnership(lockPath, token, gen)
+        ? { acquired: true, token, gen }
+        : { acquired: false, token: "", gen: 0 };
     } catch (err) {
-      if (err?.code !== "EEXIST") return { acquired: false, token: "" };
-      if (!isLockFileStale(lockPath, nowMs, staleMs)) return { acquired: false, token: "" };
-      if (!removeStaleLock(lockPath)) return { acquired: false, token: "" };
+      if (err?.code !== "EEXIST") return { acquired: false, token: "", gen: 0 };
+      const snapshot = readExistingLockValue(lockPath);
+      if (!isLockFileStale(lockPath, nowMs, staleMs)) return { acquired: false, token: "", gen: 0 };
+      if (!removeStaleLockIfUnchanged(lockPath, snapshot)) return { acquired: false, token: "", gen: 0 };
     }
   }
-  return { acquired: false, token: "" };
+  return { acquired: false, token: "", gen: 0 };
 }
 
-function isOwnedByCaller(lockPath, token) {
+function isOwnedByCaller(lockPath, token, gen = null) {
   const existing = readJsonFileStatus(lockPath);
   if (existing.status !== "ok" || !isPlainObject(existing.value)) return true;
-  return Number(existing.value.pid) === process.pid && existing.value.token === token;
+  if (Number(existing.value.pid) !== process.pid || existing.value.token !== token) return false;
+  if (gen !== null && existing.value.gen !== undefined) return Number(existing.value.gen) === Number(gen);
+  return true;
 }
 
-export function releaseLock(lockPath, token = "") {
+export function releaseLock(lockPath, token = "", gen = null) {
   try {
-    if (token && !isOwnedByCaller(lockPath, token)) return;
+    if (token && !isOwnedByCaller(lockPath, token, gen)) return;
     fs.rmSync(lockPath, { force: true });
   } catch {
     // ignore
@@ -199,7 +255,12 @@ export async function emitNotifyResult(ctx) {
     webhookFailed = !event.webhook.sent;
   }
   if (!opts.dryRun && !webhookFailed) {
-    saveWatcherState(statePath, prev, { seenIds: nextSeen, dispatchHistory: prevDispatches, lastPollTs: now });
+    saveWatcherState(
+      statePath,
+      prev,
+      { seenIds: nextSeen, dispatchHistory: prevDispatches, lastPollTs: now },
+      ctx.lockFence || null,
+    );
   }
   return {
     silent: false,

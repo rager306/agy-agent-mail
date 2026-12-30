@@ -300,7 +300,7 @@ function resolveDecisionApiKey(raw, env, home) {
 function parseDecisionTimeoutMs(raw) {
   const n = Number(raw?.timeoutMs);
   if (!Number.isFinite(n)) return null;
-  return n >= 500 && n <= 30_000 ? Math.floor(n) : null;
+  return n >= 300 && n <= 30_000 ? Math.floor(n) : null;
 }
 
 function resolveDecisionModel(raw, env) {

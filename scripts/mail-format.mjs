@@ -9,8 +9,9 @@ const REDACT_PATTERNS = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi,
   /\b(https?:\/\/)[^:\s/@]+:[^@\s]+@/gi,
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
   /\b(?:ghp_|ghs_|github_pat_|sk-[A-Za-z0-9_-]*|AIza[A-Za-z0-9_-]*|xox[baprs]-)[A-Za-z0-9._-]{8,}\b/g,
-  /((?:token|secret|password|passwd|api[_-]?key|auth)\s*[:=]\s*["']?)[^\s"',;]{6,}/gi,
+  /((?:token|secret|password|passwd|api[_-]?key|auth|typesafe_api_key)\s*[:=]\s*["']?)[^\s"',;]{6,}/gi,
 ];
 
 function replaceSecretMatch(_match, prefix) {
