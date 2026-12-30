@@ -154,9 +154,9 @@ function isRootDir(normPath) {
   return normPath === "/" || /^[a-z]:$/i.test(normPath);
 }
 
-function isNestedDir(dirA, dirB) {
-  if (isRootDir(dirA) || isRootDir(dirB)) return false;
-  return dirA.startsWith(`${dirB}/`) || dirB.startsWith(`${dirA}/`);
+function isNestedDir(termDir, workspaceDir) {
+  if (isRootDir(termDir) || isRootDir(workspaceDir)) return false;
+  return termDir.startsWith(`${workspaceDir}/`);
 }
 
 function collectTermDirs(term, platform) {

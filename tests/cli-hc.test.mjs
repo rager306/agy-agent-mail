@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   formatHcRunState,
+  matchHcWorkspaceTerminal,
   normalizeHcLaunchName,
   parseHcGetJson,
   parseHcLsJson,
@@ -492,4 +493,117 @@ test("conv-status recycle on cli-hc refuses busy/draft screens and executes /exi
     "-c",
   ]);
   assert.equal(OMP_IDLE_SCREEN.length > 0, true);
+});
+
+test("matchHcWorkspaceTerminal ignores parent-dir shell terminals and matches exact/subdir cwds", async (t) => {
+  const parentShell = makeHcTerm("/workspace", {
+    address: "t1",
+    name: "shell",
+    reported: false,
+    status: null,
+    foreground: { name: "bash", cwd: "/workspace", pid: 1001 },
+  });
+  const siblingTerm = makeHcTerm("/workspace/repo-a-extra", {
+    address: "t2",
+    name: "sibling",
+    foreground: { name: "agy", cwd: "/workspace/repo-a-extra", pid: 1002 },
+  });
+  const subdirTerm = makeHcTerm("/workspace/repo-a/packages/app", {
+    address: "t3",
+    name: "nested-app",
+    foreground: { name: "agy", cwd: "/workspace/repo-a/packages/app", pid: 1003 },
+  });
+  const exactTerm = makeHcTerm("/workspace/repo-a", {
+    address: "t4",
+    name: "exact-app",
+    foreground: { name: "agy", cwd: "/workspace/repo-a", pid: 1004 },
+  });
+
+  // Parent directory shell and sibling prefix directory must NEVER match /workspace/repo-a
+  const noMatch = matchHcWorkspaceTerminal(
+    { ok: true, terminals: [parentShell, siblingTerm] },
+    "/workspace/repo-a",
+    "linux",
+    "worker-repo-a",
+  );
+  assert.equal(noMatch.available, true);
+  assert.equal(noMatch.status, "HC_NONE");
+  assert.equal(noMatch.terminal, null);
+
+  // Terminal inside a nested subdirectory still matches /workspace/repo-a even when preferredName misses
+  const subdirMatch = matchHcWorkspaceTerminal(
+    { ok: true, terminals: [parentShell, subdirTerm] },
+    "/workspace/repo-a",
+    "linux",
+    "worker-repo-a",
+  );
+  assert.equal(subdirMatch.available, true);
+  assert.equal(subdirMatch.status, "HC_MATCHED");
+  assert.equal(subdirMatch.terminal.address, "t3");
+
+  // Exact workspace directory match takes precedence over nested subdirectory match
+  const exactMatch = matchHcWorkspaceTerminal(
+    { ok: true, terminals: [parentShell, subdirTerm, exactTerm] },
+    "/workspace/repo-a",
+    "linux",
+    "worker-repo-a",
+  );
+  assert.equal(exactMatch.status, "HC_MATCHED");
+  assert.equal(exactMatch.terminal.address, "t4");
+
+  // Windows path normalization: parent C:\work does not match C:\work\repo-a, subdir does
+  const winParent = makeHcTerm("C:\\work", {
+    address: "t10",
+    name: "pwsh",
+    reported: false,
+    status: null,
+    foreground: { name: "pwsh", cwd: "C:\\work", pid: 2001 },
+  });
+  const winSubdir = makeHcTerm("C:\\work\\repo-a\\packages\\app", {
+    address: "t11",
+    name: "win-app",
+    foreground: { name: "agy", cwd: "C:\\work\\repo-a\\packages\\app", pid: 2002 },
+  });
+  assert.equal(
+    matchHcWorkspaceTerminal({ ok: true, terminals: [winParent] }, "C:\\work\\repo-a", "win32", "worker-win").status,
+    "HC_NONE",
+  );
+  const winMatch = matchHcWorkspaceTerminal(
+    { ok: true, terminals: [winParent, winSubdir] },
+    "C:\\work\\repo-a",
+    "win32",
+    "worker-win",
+  );
+  assert.equal(winMatch.status, "HC_MATCHED");
+  assert.equal(winMatch.terminal.address, "t11");
+
+  // End-to-end conv-status check: stopped workspace under parent shell reports HC_NONE (not HC_OPEN / t1)
+  const { homeDir, repoDir, env } = await setupHcFixture(t, {
+    prefix: "agy-hc-parent-",
+    inboxEntries: [["worker-stopped", []]],
+    workspaces: {
+      agent: "worker-stopped",
+      surface: "cli-hc",
+      hcTerminalName: "worker-stopped",
+      herdrAgentKind: "agy",
+    },
+  });
+  const state = {
+    cwd: repoDir,
+    terms: [
+      makeHcTerm(homeDir, {
+        address: "t1",
+        name: "parent-shell",
+        reported: false,
+        status: null,
+        foreground: { name: "bash", cwd: homeDir, pid: 3001 },
+      }),
+    ],
+  };
+  const statusRes = await runStatusCommand(parseConvStatusArgs(["--all-workspaces", "--json"]), env, {
+    homeDir,
+    spawnImpl: makeHcSpawnMock(state, []),
+  });
+  assert.equal(statusRes.exitCode, 0);
+  assert.equal(statusRes.output.rows[0].runState, "HC_NONE");
 });
