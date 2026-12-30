@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.9.1
+
+- **Fixed `cli-hc` parent-directory false match (`scripts/hc-surface.mjs`):**
+  - Updated `isNestedDir(termDir, workspaceDir)` so nested directory matching only matches when a terminal's directory is strictly inside the target workspace (``termDir.startsWith(`${workspaceDir}/`)``), preventing a generic shell terminal sitting in a parent directory from falsely matching stopped workspaces beneath it as `HC_OPEN` instead of `HC_NONE`.
+  - Added unit tests in `tests/cli-hc.test.mjs` covering parent-directory rejection (`HC_NONE`), sibling-prefix non-collision, nested subdirectory and exact-path precedence (`HC_MATCHED`) when `preferredName` misses, Windows path normalization, and end-to-end `conv-status` output.
+
 ## 1.9.0
 
 - **`herdr-core` (`surface: "cli-hc"`) surface probe, status, dispatch, Wake-on-Mail, and safe recycle (`scripts/hc-surface.mjs`, `scripts/watcher-hc.mjs`, `scripts/hc-recycle.mjs`, `scripts/mail-config.mjs`, `scripts/cli-surface.mjs`, `scripts/conv-status.mjs`, `scripts/conv-dispatch.mjs`, `scripts/conv-recycle.mjs`, `scripts/mail-watcher.mjs`):**
