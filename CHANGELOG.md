@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.8.0
+
+- **Tier-2 Wake-on-Mail (`--herdr-autostart`) for stopped `cli-herdr` sessions (`scripts/watcher-herdr-autostart.mjs`, `scripts/mail-config.mjs`, `scripts/watcher-args.mjs`, `scripts/watcher-modes.mjs`, `scripts/mail-watcher.mjs`):**
+  - Added trusted-only workspace boot metadata (`herdrAutostartCmd`, `bootTier`: `core|on-demand|manual`, `bootResumeMode`: `auto|fresh|continue|conversation`, `herdrAgentKind`: `agy|omp`) and env overrides (`AGY_AGENT_MAIL_HERDR_AUTOSTART_CMD`, `AGY_AGENT_MAIL_BOOT_TIER`, `AGY_AGENT_MAIL_BOOT_RESUME_MODE`, `AGY_AGENT_MAIL_HERDR_AGENT_KIND`), strictly ignored in untrusted repo `.agents/agent-mail.json`.
+  - Added optional external launcher support (`herdrAutostartCmd` / `--herdr-autostart-cmd <bin>`, invoked with `shell: false` and `[herdrSession, "--stagger", "0"]`, blocking Windows `.cmd`/`.bat` shims) and built-in native autostart fallback launching headless `herdr --session <session> server` (via `systemd-run --unit=herdr-session-<session>` on Linux when available, else detached `spawn`), waiting for socket + pane, honoring Herdr `0.9.5` native `session.json` auto-restore (`AUTO_RESTORED`, re-probing on `agent_pane_busy`/`agent_name_taken`), normalizing agent names to `^[a-z][a-z0-9_-]{0,31}$` (prepending `a-` to digit-prefixed names), and falling back to `herdr agent start` on empty shell panes.
+  - Enforced fail-closed security gates: triggers autostart only for actionable non-FYI, non-closure messages already passing `dispatchAllowedFrom`, `dispatchRequireTag`, cooldown, hourly cap, and optional `--decision-triage`; never wakes stopped sessions for normal FYI messages (`--herdr-fyi-submit`) or `bootTier: "manual"` (unless `--herdr-autostart-manual` is passed); enforces per-workspace autostart cooldown (`--herdr-autostart-cooldown-ms`, default `120000`) and emits `agent_mail_herdr_autostart_failed` without consuming `seenIds` on boot failure.
+
 ## 1.7.0
 
 - **Burst resilience, single-flight MCP session pooling, and timeout propagation (`scripts/mail-rpc.mjs`, `scripts/conv-status.mjs`, `scripts/mail-watcher.mjs`):**

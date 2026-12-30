@@ -29,6 +29,7 @@ import {
   DEFAULT_DISPATCH_COOLDOWN_MS,
   DEFAULT_DISPATCH_MAX_PER_HOUR,
   DEFAULT_DISPATCH_TIMEOUT_MS,
+  DEFAULT_HERDR_AUTOSTART_COOLDOWN_MS,
   LOCK_STALE_MS,
   MAX_DISPATCH_IDS,
   MAX_DISPATCH_TIMEOUT_MS,
@@ -41,6 +42,7 @@ import {
 } from "./watcher-args.mjs";
 import { buildRemoteMailRefusal, runCliServerMode, runRemoteMailSurfaceGuard } from "./watcher-cli-server.mjs";
 import { annotateOnEarlyTriage, runConversationMode, selectUnannotatedEscalations } from "./watcher-conversation.mjs";
+import { normalizeHerdrAgentName } from "./watcher-herdr-autostart.mjs";
 import { findHerdrTargetPane, runDecisionTriageStep, runDispatchMode, runHerdrMode } from "./watcher-modes.mjs";
 import { acquireLock, emitNotifyResult, releaseLock, watcherKey } from "./watcher-state.mjs";
 
@@ -52,11 +54,13 @@ export {
   DEFAULT_DISPATCH_COOLDOWN_MS,
   DEFAULT_DISPATCH_MAX_PER_HOUR,
   DEFAULT_DISPATCH_TIMEOUT_MS,
+  DEFAULT_HERDR_AUTOSTART_COOLDOWN_MS,
   findHerdrTargetPane,
   LOCK_STALE_MS,
   MAX_DISPATCH_IDS,
   MAX_DISPATCH_TIMEOUT_MS,
   MAX_SEEN_IDS,
+  normalizeHerdrAgentName,
   parseWatcherArgs,
   releaseLock,
 };
@@ -162,12 +166,25 @@ const MODE_HANDLERS = {
   dispatch: runDispatchMode,
 };
 
+function pickFirstNonEmpty(a, b, fallback = "") {
+  if (a) return a;
+  return b || fallback;
+}
+
+function resolveDefaultAgentKind(harness) {
+  return harness === "omp" ? "omp" : "agy";
+}
+
 function resolveMergedModeOpts(opts, config, effectiveMode) {
   return {
     ...opts,
     mode: effectiveMode,
-    cliModel: opts.cliModel || config.cliModel || "",
-    herdrSession: opts.herdrSession || config.herdrSession || "",
+    cliModel: pickFirstNonEmpty(opts.cliModel, config.cliModel),
+    herdrSession: pickFirstNonEmpty(opts.herdrSession, config.herdrSession),
+    herdrAutostartCmd: pickFirstNonEmpty(opts.herdrAutostartCmd, config.herdrAutostartCmd),
+    bootTier: pickFirstNonEmpty(config.bootTier, ""),
+    bootResumeMode: pickFirstNonEmpty(config.bootResumeMode, "auto"),
+    herdrAgentKind: pickFirstNonEmpty(config.herdrAgentKind, resolveDefaultAgentKind(opts.harness)),
   };
 }
 

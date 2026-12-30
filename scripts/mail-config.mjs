@@ -24,6 +24,14 @@ const REPO_ALLOWED_TOKEN_ENV_RE = /^(?:AGY_AGENT_MAIL_|AGENT_MAIL_)[A-Z0-9_]*$/i
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 export const SAFE_HERDR_SESSION_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+export const VALID_BOOT_TIERS = Object.freeze(["core", "on-demand", "manual"]);
+export const VALID_BOOT_RESUME_MODES = Object.freeze(["auto", "fresh", "continue", "conversation"]);
+export const VALID_HERDR_AGENT_KINDS = Object.freeze(["agy", "omp"]);
+export const DEFAULT_BOOT_RESUME_MODE = "auto";
+const VALID_BOOT_TIER_SET = new Set(VALID_BOOT_TIERS);
+const VALID_BOOT_RESUME_MODE_SET = new Set(VALID_BOOT_RESUME_MODES);
+const VALID_HERDR_AGENT_KIND_SET = new Set(VALID_HERDR_AGENT_KINDS);
+const UNSAFE_CMD_CHARS_RE = /[\r\n\0]/;
 export const DEFAULT_AUTONOMOUS_TAG = "[GO]";
 export const DEFAULT_CONVERSATION_MODEL = "flash";
 export const DEFAULT_CONVERSATION_TAGS = Object.freeze(["agent-mail", "hq-dispatch"]);
@@ -389,6 +397,50 @@ function normalizeOptionalHerdrSession(raw) {
   return candidate && SAFE_HERDR_SESSION_RE.test(candidate) ? candidate : "";
 }
 
+export function normalizeBootTier(raw) {
+  const s = String(raw ?? "")
+    .trim()
+    .toLowerCase();
+  return VALID_BOOT_TIER_SET.has(s) ? s : "";
+}
+
+export function normalizeBootResumeMode(raw) {
+  const s = String(raw ?? "")
+    .trim()
+    .toLowerCase();
+  return VALID_BOOT_RESUME_MODE_SET.has(s) ? s : DEFAULT_BOOT_RESUME_MODE;
+}
+
+export function normalizeHerdrAgentKind(raw) {
+  const s = String(raw ?? "")
+    .trim()
+    .toLowerCase();
+  return VALID_HERDR_AGENT_KIND_SET.has(s) ? s : "";
+}
+
+export function normalizeOptionalCommandPath(raw) {
+  const candidate = String(raw ?? "").trim();
+  if (!candidate || candidate.length > 512) return "";
+  return UNSAFE_CMD_CHARS_RE.test(candidate) ? "" : candidate;
+}
+
+function resolveHerdrBootFields(ctx) {
+  const rawAutostartCmd = resolveTrustedConversationField(
+    ctx,
+    "AGY_AGENT_MAIL_HERDR_AUTOSTART_CMD",
+    "herdrAutostartCmd",
+  );
+  const rawBootTier = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_BOOT_TIER", "bootTier");
+  const rawBootResumeMode = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_BOOT_RESUME_MODE", "bootResumeMode");
+  const rawAgentKind = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_HERDR_AGENT_KIND", "herdrAgentKind");
+  return {
+    herdrAutostartCmd: normalizeOptionalCommandPath(rawAutostartCmd),
+    bootTier: normalizeBootTier(rawBootTier),
+    bootResumeMode: normalizeBootResumeMode(rawBootResumeMode),
+    herdrAgentKind: normalizeHerdrAgentKind(rawAgentKind),
+  };
+}
+
 function resolveConversationFields(ctx) {
   const conversationProjectId = resolveTrustedConversationField(
     ctx,
@@ -421,6 +473,7 @@ function resolveConversationFields(ctx) {
     conversationAnchorId,
     conversationModel: normalizeConversationModel(rawModel),
     conversationTags: normalizeConversationTags(rawTags),
+    ...resolveHerdrBootFields(ctx),
   };
 }
 
