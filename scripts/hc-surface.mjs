@@ -11,7 +11,7 @@
 
 import { spawnSync } from "node:child_process";
 import { hasOmpBusyScreen, hasOmpBusyTitle, isOmpHerdrAgent, readProcessMetrics } from "./cli-surface.mjs";
-import { DEFAULT_HC_BIN, SAFE_HC_TERMINAL_NAME_RE } from "./mail-config.mjs";
+import { DEFAULT_HC_BIN, normalizeHcLabelValue, SAFE_HC_TERMINAL_NAME_RE } from "./mail-config.mjs";
 import { normalizeWorkspacePath, resolveGitWorktreeParent } from "./mail-lib.mjs";
 import { execSyncSafe } from "./watcher-state.mjs";
 
@@ -26,7 +26,14 @@ const HC_STATUS_LABELS = {
 const KIND_ALIASES = { agy: "agy", antigravity: "agy", omp: "omp", "oh-my-pi": "omp", pi: "omp" };
 const HC_IDLE_STATES = new Set(["idle", "done"]);
 const HC_BUSY_STATES = new Set(["working", "blocked"]);
+export const HC_PRESERVED_LABEL_KEYS = Object.freeze(["agent", "tier", "factory", "herdr.space", "herdr.tab"]);
+const HC_PRESERVED_LABEL_SET = new Set(HC_PRESERVED_LABEL_KEYS);
+const HC_SPACE_LABEL_KEYS = new Set(["herdr.space", "herdr.tab"]);
 const SHELL_PROC_NAMES = new Set(["bash", "sh", "zsh", "fish", "dash", "pwsh", "powershell", "cmd"]);
+const JS_RUNTIME_NAMES = new Set(["node", "bun", "deno"]);
+const HC_NOT_FOUND_RE = /\bnot[_ ]found\b|\bno\s+(?:such\s+)?terminal\b|\bunknown\s+terminal\b/i;
+const OMP_ARGV_RE = /(?:^|[/\\])(?:omp|oh-my-pi)(?:\.exe|\.js|\.mjs|\.cjs)?$/i;
+const AGY_ARGV_RE = /(?:^|[/\\])(?:agy|antigravity)(?:\.exe|\.js|\.mjs|\.cjs)?$/i;
 const ACTIVE_SCREEN_MARKERS = [
   "esc Close",
   "esc to cancel",
@@ -107,18 +114,28 @@ export function probeHcSnapshot(opts = {}) {
   return { ok: true, terminals: parseHcLsJson(res.stdout) };
 }
 
+function isHcNotFoundFailure(res) {
+  const combined = `${String(res?.stdout || "")}\n${String(res?.stderr || "")}`;
+  return HC_NOT_FOUND_RE.test(combined);
+}
+
 export function probeHcTerminalDetail(opts = {}) {
   const target = String(opts.target || "").trim();
-  if (!target) return { ok: false, error: "missing_target", terminal: null };
+  if (!target) return { ok: false, notFound: false, error: "missing_target", terminal: null };
   const res = runHcCmd(opts.spawnImpl, {
     hcBin: opts.hcBin,
     args: ["get", target, "--json"],
     cwd: opts.cwd,
     timeout: 5_000,
   });
-  if (isSpawnFail(res)) return { ok: false, error: "hc_get_failed", terminal: null };
+  if (isSpawnFail(res)) {
+    const notFound = isHcNotFoundFailure(res);
+    return { ok: false, notFound, error: notFound ? "hc_not_found" : "hc_get_failed", terminal: null };
+  }
   const terminal = parseHcGetJson(res.stdout);
-  return terminal ? { ok: true, terminal } : { ok: false, error: "hc_invalid_json", terminal: null };
+  return terminal
+    ? { ok: true, notFound: false, terminal }
+    : { ok: false, notFound: false, error: "hc_invalid_json", terminal: null };
 }
 
 function hasGenericActiveMarker(screenText) {
@@ -210,15 +227,29 @@ export function getHcTargetRef(term) {
   return name || String(term?.address || "").trim();
 }
 
+function stripBinaryName(rawName) {
+  return normalizeLower(rawName)
+    .replace(/^.*[/\\]/, "")
+    .replace(/\.exe$/i, "");
+}
+
 function detectKindFromName(rawName) {
-  return KIND_ALIASES[normalizeLower(rawName)] || "";
+  return KIND_ALIASES[stripBinaryName(rawName)] || "";
+}
+
+function detectKindFromWrapperArgv(argv) {
+  if (!Array.isArray(argv) || argv.length < 2) return "";
+  if (!JS_RUNTIME_NAMES.has(stripBinaryName(argv[0]))) return "";
+  const rest = argv.slice(1).map((x) => String(x || ""));
+  if (rest.some((arg) => OMP_ARGV_RE.test(arg))) return "omp";
+  return rest.some((arg) => AGY_ARGV_RE.test(arg)) ? "agy" : "";
 }
 
 function collectAgentKindCandidates(detail, fallbackKind) {
   const statusApp = detail?.status ? detail.status.app : "";
   const fgName = detail?.foreground ? detail.foreground.name : "";
   const argv0 = Array.isArray(detail?.argv) ? detail.argv[0] : "";
-  return [statusApp, fgName, argv0, fallbackKind];
+  return [statusApp, fgName, argv0, detectKindFromWrapperArgv(detail?.argv), fallbackKind];
 }
 
 export function detectHcAgentKind(detail, fallbackKind = "") {
@@ -298,4 +329,100 @@ export function probeHcProcessMetrics(detail, opts = {}) {
       ? opts.procReader(pid) || {}
       : readProcessMetrics(pid, { platform: opts.platform, spawnImpl: opts.spawnImpl });
   return { pid, rssMiB: m.rssMiB ?? null, swapMiB: m.swapMiB ?? null, uptimeSec: m.uptimeSec ?? null };
+}
+
+function addPreservedLabel(out, rawKey, rawVal) {
+  const key = String(rawKey ?? "").trim();
+  const val = HC_PRESERVED_LABEL_SET.has(key) ? normalizeHcLabelValue(rawVal) : "";
+  if (val) out[key] = val;
+}
+
+function addLabelPairString(out, item) {
+  const text = String(item ?? "");
+  const eqIdx = text.indexOf("=");
+  if (eqIdx > 0) addPreservedLabel(out, text.slice(0, eqIdx), text.slice(eqIdx + 1));
+}
+
+function extractLabelsFromObject(rawLabels, out) {
+  for (const [key, val] of Object.entries(rawLabels)) addPreservedLabel(out, key, val);
+}
+
+export function extractHcLabels(rawLabels) {
+  const out = {};
+  if (!rawLabels || typeof rawLabels !== "object") return out;
+  if (Array.isArray(rawLabels)) {
+    for (const item of rawLabels) addLabelPairString(out, item);
+    return out;
+  }
+  extractLabelsFromObject(rawLabels, out);
+  return out;
+}
+
+function copyNonSpaceLabel(out, key, val) {
+  if (!HC_SPACE_LABEL_KEYS.has(key)) addPreservedLabel(out, key, val);
+}
+
+export function stripHcSpaceLabels(labels) {
+  const out = {};
+  if (!labels || typeof labels !== "object") return out;
+  for (const [key, val] of Object.entries(labels)) copyNonSpaceLabel(out, key, val);
+  return out;
+}
+
+function applySpaceLabels(merged, wsConfig) {
+  addPreservedLabel(merged, "herdr.space", wsConfig?.hcSpace);
+  addPreservedLabel(merged, "herdr.tab", wsConfig?.hcTab);
+  return merged;
+}
+
+export function buildHcWorkspaceLabels({
+  existingLabels = null,
+  wsConfig = null,
+  bootTier = "",
+  includeSpaceLabels = true,
+} = {}) {
+  const merged = extractHcLabels(existingLabels);
+  addPreservedLabel(merged, "agent", wsConfig?.agent);
+  addPreservedLabel(merged, "tier", bootTier || wsConfig?.bootTier);
+  addPreservedLabel(merged, "factory", wsConfig?.factoryId);
+  return includeSpaceLabels === false ? stripHcSpaceLabels(merged) : applySpaceLabels(merged, wsConfig);
+}
+
+function appendPreservedLabelArgs(argv, labels) {
+  for (const key of HC_PRESERVED_LABEL_KEYS) {
+    const val = normalizeHcLabelValue(labels?.[key]);
+    if (val) argv.push("--label", `${key}=${val}`);
+  }
+}
+
+function appendExtraArgs(argv, extraArgs) {
+  if (Array.isArray(extraArgs)) argv.push(...extraArgs);
+}
+
+export function buildHcRunArgv({ name, cwd, agentKind, extraArgs = [], keep = false, labels = null }) {
+  const argv = ["run", "--bg", "--no-parent", "--outlive-parent"];
+  if (keep) argv.push("--keep");
+  argv.push("--name", name, "--cwd", cwd);
+  appendPreservedLabelArgs(argv, labels);
+  argv.push("--", agentKind);
+  appendExtraArgs(argv, extraArgs);
+  return argv;
+}
+
+export function isHcTerminalExited(detailRes) {
+  if (detailRes?.notFound === true) return true;
+  return Boolean(detailRes?.ok) && isExitedDetail(detailRes.terminal);
+}
+
+function hasBusyAgentTitle(detail) {
+  return hasOmpBusyTitle({ agent: "omp", terminal_title_stripped: detail?.title || "" });
+}
+
+function isUnreportedLiveShell(detail) {
+  return isLiveTerminal(detail) && !readReportedState(detail) && isPlainShellForeground(detail);
+}
+
+export function isBareShellHcTerminal(detail) {
+  if (!detail || typeof detail !== "object") return false;
+  return isUnreportedLiveShell(detail) && !detectHcAgentKind(detail) && !hasBusyAgentTitle(detail);
 }

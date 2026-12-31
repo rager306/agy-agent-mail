@@ -12,7 +12,10 @@ import { spawnSync } from "node:child_process";
 import { DEFAULT_RSS_WARN_MIB, isOmpHerdrAgent, isUnsupportedWinCmdShim } from "./cli-surface.mjs";
 import { failDispatch } from "./conv-dispatch.mjs";
 import {
+  buildHcRunArgv,
+  buildHcWorkspaceLabels,
   getHcTargetRef,
+  isHcTerminalExited,
   matchHcWorkspaceTerminal,
   normalizeHcLaunchName,
   probeHcProcessMetrics,
@@ -74,7 +77,8 @@ function locateLiveHcTarget(pre, ctx, opts) {
   if (!match.terminal) return { error: failRecycle("no_matching_terminal", { workspace: ctx.ws.workspaceKey }) };
   const target = getHcTargetRef(match.terminal);
   const detailRes = probeHcTerminalDetail({ hcBin: pre.hcBin, target, cwd: pre.cwd, spawnImpl: pre.spawnImpl });
-  return { target, detail: detailRes.ok ? detailRes.terminal : match.terminal };
+  if (!detailRes.ok) return { error: failRecycle("hc_get_failed", { workspace: ctx.ws.workspaceKey, target }) };
+  return { target, detail: detailRes.terminal };
 }
 
 function verifyHcTargetIdle(pre, ctx, opts, located) {
@@ -153,31 +157,29 @@ function buildHcRecycleCommands({ info, ctx, opts, pre, buildRestartArgsFn }) {
     ctx.wsConfig.conversationAnchorId || "",
     info.agentKind,
   );
+  const keep = info.detail?.keep === true || ctx.wsConfig.hcKeep === true;
+  const labels = buildHcWorkspaceLabels({
+    existingLabels: info.detail?.labels,
+    wsConfig: ctx.wsConfig,
+    bootTier: opts.bootTier || ctx.wsConfig.bootTier,
+    includeSpaceLabels: true,
+  });
   return {
     launchName,
     restartArgs,
+    keep,
+    labels,
     exitArgv: ["send", info.target, "/exit"],
     rmArgv: ["rm", info.target],
-    runArgv: [
-      "run",
-      "--bg",
-      "--no-parent",
-      "--outlive-parent",
-      "--name",
-      launchName,
-      "--cwd",
-      pre.cwd,
-      "--",
-      info.agentKind,
-      ...restartArgs,
-    ],
+    runArgv: buildHcRunArgv({
+      name: launchName,
+      cwd: pre.cwd,
+      agentKind: info.agentKind,
+      extraArgs: restartArgs,
+      keep,
+      labels,
+    }),
   };
-}
-
-function isExitedResponse(cur) {
-  if (!cur.ok) return true;
-  const st = String(cur.terminal?.state || "").toLowerCase();
-  return Boolean(st) && st !== "live";
 }
 
 function waitForHcExit(pre, target, ctx, exitTimeoutMs) {
@@ -186,7 +188,7 @@ function waitForHcExit(pre, target, ctx, exitTimeoutMs) {
   for (let i = 0; i < maxPolls; i += 1) {
     sleep(500);
     const cur = probeHcTerminalDetail({ hcBin: pre.hcBin, target, cwd: pre.cwd, spawnImpl: pre.spawnImpl });
-    if (isExitedResponse(cur)) return true;
+    if (isHcTerminalExited(cur)) return true;
   }
   return false;
 }
@@ -229,6 +231,8 @@ function applyHcRecycleSteps({ pre, info, cmds, before, ctx, opts }) {
       surface: "cli-hc",
       workspace: ctx.ws.workspaceKey,
       agent: ctx.wsConfig.agent,
+      keep: cmds.keep,
+      labels: cmds.labels,
       restartArgs: cmds.restartArgs,
       before,
       after: probeAfterRecycleMetrics(pre, ctx, cmds.launchName),
@@ -266,6 +270,8 @@ function buildPreviewHcRecycle(ctx, pre, before, cmds) {
       surface: "cli-hc",
       workspace: ctx.ws.workspaceKey,
       agent: ctx.wsConfig.agent,
+      keep: cmds.keep,
+      labels: cmds.labels,
       before,
       restartArgs: cmds.restartArgs,
       commands: {

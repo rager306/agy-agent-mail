@@ -694,9 +694,15 @@ export function formatRssCell(rssMiB, warnMiB = DEFAULT_RSS_WARN_MIB) {
 }
 
 export {
+  buildHcRunArgv,
+  buildHcWorkspaceLabels,
   detectHcAgentKind,
+  extractHcLabels,
   formatHcRunState,
   getHcTargetRef,
+  HC_PRESERVED_LABEL_KEYS,
+  isBareShellHcTerminal,
+  isHcTerminalExited,
   matchHcWorkspaceTerminal,
   normalizeHcLaunchName,
   parseHcGetJson,
@@ -707,4 +713,5 @@ export {
   probeHcTerminalScreen,
   resolveHcTerminalStatus,
   runHcCmd,
+  stripHcSpaceLabels,
 } from "./hc-surface.mjs";

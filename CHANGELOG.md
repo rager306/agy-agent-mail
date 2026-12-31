@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.10.0
+
+- **Preserved `--keep` and factory `herdr.space`/`herdr.tab` labels across `hc-recycle.mjs` and native `watcher-hc.mjs` (`scripts/mail-config.mjs`, `scripts/hc-surface.mjs`, `scripts/hc-recycle.mjs`, `scripts/watcher-hc.mjs`):**
+  - Added optional trusted workspace config fields (`hcKeep` boolean defaulting to `false`, plus `hcSpace`, `hcTab`, and `factoryId` validated against `/^[a-zA-Z0-9._/-]{1,64}$/`) and corresponding env overrides (`AGY_AGENT_MAIL_HC_KEEP`, `AGY_AGENT_MAIL_HC_SPACE`, `AGY_AGENT_MAIL_HC_TAB`, `AGY_AGENT_MAIL_FACTORY_ID`), strictly ignored in untrusted repo `.agents/agent-mail.json`.
+  - Updated `hc-recycle.mjs` to preserve `keep` (`info.detail?.keep === true || wsConfig.hcKeep === true`) and managed labels (`agent`, `tier`, `factory`, `herdr.space`, `herdr.tab`, merging existing terminal labels with trusted workspace overrides while dropping internal runtime labels) across `hc rm` -> `hc run`.
+  - Updated `watcher-hc.mjs` (`buildHcNativeRunArgs`) to pass `--keep` and configured labels for root workspace terminals (stripping `herdr.space`/`herdr.tab` for short-lived helper subagents) and added a fail-closed stale bare-shell reclaim guard (`hc kill` -> wait exit -> `hc rm` before `hc run --name ...`) so `hc --keep` terminals recovered as bare shells after loss never cause name collisions while live non-shell terminals are never killed.
+
 ## 1.9.1
 
 - **Fixed `cli-hc` parent-directory false match (`scripts/hc-surface.mjs`):**

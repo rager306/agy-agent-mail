@@ -25,6 +25,7 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 export const SAFE_HERDR_SESSION_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 export const SAFE_HC_TERMINAL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+export const SAFE_HC_LABEL_VALUE_RE = /^[a-zA-Z0-9._/-]{1,64}$/;
 export const DEFAULT_HC_BIN = "herdr-core";
 export const VALID_BOOT_TIERS = Object.freeze(["core", "on-demand", "manual"]);
 export const VALID_BOOT_RESUME_MODES = Object.freeze(["auto", "fresh", "continue", "conversation"]);
@@ -428,6 +429,11 @@ export function normalizeHcTerminalName(raw) {
   return SAFE_HC_TERMINAL_NAME_RE.test(s) ? s : "";
 }
 
+export function normalizeHcLabelValue(raw) {
+  const s = String(raw ?? "").trim();
+  return SAFE_HC_LABEL_VALUE_RE.test(s) ? s : "";
+}
+
 export function normalizeOptionalCommandPath(raw) {
   const candidate = String(raw ?? "").trim();
   if (!candidate || candidate.length > 512) return "";
@@ -437,9 +443,17 @@ export function normalizeOptionalCommandPath(raw) {
 function resolveHcConfigFields(ctx) {
   const rawHcBin = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_HC_BIN", "hcBin");
   const rawHcName = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_HC_TERMINAL_NAME", "hcTerminalName");
+  const rawHcKeep = resolveTrustedConversationRaw(ctx, "AGY_AGENT_MAIL_HC_KEEP", "hcKeep");
+  const rawHcSpace = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_HC_SPACE", "hcSpace");
+  const rawHcTab = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_HC_TAB", "hcTab");
+  const rawFactoryId = resolveTrustedConversationField(ctx, "AGY_AGENT_MAIL_FACTORY_ID", "factoryId");
   return {
     hcBin: normalizeOptionalCommandPath(rawHcBin) || DEFAULT_HC_BIN,
     hcTerminalName: normalizeHcTerminalName(rawHcName),
+    hcKeep: parseOptionalBool(rawHcKeep) === true,
+    hcSpace: normalizeHcLabelValue(rawHcSpace),
+    hcTab: normalizeHcLabelValue(rawHcTab),
+    factoryId: normalizeHcLabelValue(rawFactoryId),
   };
 }
 
