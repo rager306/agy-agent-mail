@@ -32,6 +32,7 @@ export {
   buildActionableSignature,
   buildInjectStepsResponse,
   buildStopBlockResponse,
+  buildStopContinueResponse,
   classifyInbox,
   formatPreInvocationMessage,
   formatSessionStartMessage,

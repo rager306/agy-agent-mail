@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.10.1
+
+- **Aligned native `Stop` hook with `agy 1.6.7` `hooks.md` and raised hook timeout headroom (`scripts/mail-format.mjs`, `scripts/inbox-guard.mjs`, `hooks.json`):**
+  - Switched `buildStopBlockResponse` from `"block"` to the canonical `hooks.md` `{ decision: "continue", reason }` payload (verified live on `agy 1.6.7`).
+  - Added early exit in `handleStop` when `payload.continuationActive === true`, `payload.executionNum > 0`, or `lastUserInput` is a `/compact` (including `/compact [auto-resume]`) turn so `Stop` ACK reminders never loop or collide with `agy-workflow-hygiene` auto-compaction.
+  - Raised `SessionStart`, `PreInvocation`, and `Stop` `timeout` in `hooks.json` from `5s` to `10s` (keeping internal `fetchInbox` timeout at `1.5s` and JS watchdog at `4.5s`) to prevent Node cold-start kills under CPU load.
+
 ## 1.10.0
 
 - **Preserved `--keep` and factory `herdr.space`/`herdr.tab` labels across `hc-recycle.mjs` and native `watcher-hc.mjs` (`scripts/mail-config.mjs`, `scripts/hc-surface.mjs`, `scripts/hc-recycle.mjs`, `scripts/watcher-hc.mjs`):**

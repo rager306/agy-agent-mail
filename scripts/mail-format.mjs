@@ -200,6 +200,12 @@ export function buildStopBlockResponse(reason) {
   return { decision: "block", reason: bounded };
 }
 
+export function buildStopContinueResponse(reason) {
+  const bounded = truncateUtf8(String(reason || "").trim(), MAX_INJECT_BYTES);
+  if (!bounded) return {};
+  return { decision: "continue", reason: bounded };
+}
+
 function buildTailLines(config, actionText) {
   const tail = [];
   if (config.webUrl) tail.push(`Web UI: ${config.webUrl}`);

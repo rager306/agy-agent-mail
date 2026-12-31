@@ -658,9 +658,9 @@ describe("SessionStart, PreInvocation, and Stop hooks", () => {
       assert.deepEqual(preRepeat, {});
       assert.equal(hitCount, 4);
 
-      // 7. Stop emits StopHookResult { decision: "block", reason } ONCE for unacked #10, then suppresses repeat
+      // 7. Stop emits StopHookResult { decision: "continue", reason } ONCE for unacked #10, then suppresses repeat
       const stop1 = await handleStop(payload, env, { homeDir: tmp, nowMs: () => now });
-      assert.equal(stop1.decision, "block");
+      assert.equal(stop1.decision, "continue");
       assert.equal("injectSteps" in stop1, false);
       assert.ok(stop1.reason?.includes("#10"));
 
