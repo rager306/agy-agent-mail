@@ -14,14 +14,18 @@ import { failDispatch } from "./conv-dispatch.mjs";
 import {
   buildHcRunArgv,
   buildHcWorkspaceLabels,
+  findRecycleLockedHcTerminal,
   getHcTargetRef,
   isHcTerminalExited,
+  matchesHcTerminalName,
   matchHcWorkspaceTerminal,
   normalizeHcLaunchName,
   probeHcProcessMetrics,
   probeHcSnapshot,
   probeHcTerminalDetail,
   probeHcTerminalScreen,
+  probePreferredHcRecycleLock,
+  readHcRecycleLock,
   resolveHcTerminalStatus,
   runHcCmd,
 } from "./hc-surface.mjs";
@@ -69,12 +73,42 @@ function resolveHcRecyclePreconditions(ctx, opts) {
   };
 }
 
+function refuseRecycleLocked(ctx, target, recycleLock) {
+  return failRecycle("refused_recycle_locked", {
+    workspace: ctx.ws.workspaceKey,
+    target,
+    runState: "HC_RECYCLE_LOCKED",
+    recycleLock,
+  });
+}
+
+function checkExitedRecycleLock(pre, ctx, snapshot, preferredName) {
+  const locked = findRecycleLockedHcTerminal(snapshot, pre.cwd, pre.platform, preferredName);
+  if (locked) {
+    return { error: refuseRecycleLocked(ctx, getHcTargetRef(locked) || preferredName, readHcRecycleLock(locked)) };
+  }
+  const candidate = preferredName || normalizeHcLaunchName(ctx.wsConfig.agent);
+  const probed = probePreferredHcRecycleLock({
+    hcBin: pre.hcBin,
+    targetName: candidate,
+    cwd: pre.cwd,
+    spawnImpl: pre.spawnImpl,
+  });
+  return probed ? { error: refuseRecycleLocked(ctx, probed.target, probed.recycleLock) } : null;
+}
+
 function locateLiveHcTarget(pre, ctx, opts) {
   const preferredName = firstNonEmpty(opts.hcTerminalName, ctx.wsConfig.hcTerminalName);
   const snapshot = probeHcSnapshot({ hcBin: pre.hcBin, cwd: pre.cwd, spawnImpl: pre.spawnImpl });
   if (!snapshot.ok) return { error: failRecycle("hc_unavailable", { workspace: ctx.ws.workspaceKey }) };
   const match = matchHcWorkspaceTerminal(snapshot, pre.cwd, pre.platform, preferredName);
-  if (!match.terminal) return { error: failRecycle("no_matching_terminal", { workspace: ctx.ws.workspaceKey }) };
+  const missedPreferred =
+    Boolean(preferredName) && (!match.terminal || !matchesHcTerminalName(match.terminal, preferredName));
+  if (!match.terminal || missedPreferred) {
+    const lockedErr = checkExitedRecycleLock(pre, ctx, snapshot, preferredName);
+    if (lockedErr) return lockedErr;
+    if (!match.terminal) return { error: failRecycle("no_matching_terminal", { workspace: ctx.ws.workspaceKey }) };
+  }
   const target = getHcTargetRef(match.terminal);
   const detailRes = probeHcTerminalDetail({ hcBin: pre.hcBin, target, cwd: pre.cwd, spawnImpl: pre.spawnImpl });
   if (!detailRes.ok) return { error: failRecycle("hc_get_failed", { workspace: ctx.ws.workspaceKey, target }) };
@@ -82,6 +116,8 @@ function locateLiveHcTarget(pre, ctx, opts) {
 }
 
 function verifyHcTargetIdle(pre, ctx, opts, located) {
+  const recycleLock = readHcRecycleLock(located.detail);
+  if (recycleLock) return { error: refuseRecycleLocked(ctx, located.target, recycleLock) };
   const fallbackKind = firstNonEmpty(ctx.wsConfig.herdrAgentKind, opts.harness === "omp" ? "omp" : "agy");
   const status = resolveHcTerminalStatus(located.detail, {
     hcBin: pre.hcBin,

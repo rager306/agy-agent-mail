@@ -12,13 +12,18 @@ import { isUnsupportedWinCmdShim } from "./cli-surface.mjs";
 import {
   buildHcRunArgv,
   buildHcWorkspaceLabels,
+  findRecycleLockedHcTerminal,
   getHcTargetRef,
   isBareShellHcTerminal,
+  isHcRecycleLocked,
   isHcTerminalExited,
+  matchesHcTerminalName,
   matchHcWorkspaceTerminal,
   normalizeHcLaunchName,
   probeHcSnapshot,
   probeHcTerminalDetail,
+  probePreferredHcRecycleLock,
+  readHcRecycleLock,
   resolveHcTerminalStatus,
   runHcCmd,
   stripHcSpaceLabels,
@@ -68,23 +73,71 @@ function resolveLaunchHcName(opts, config) {
 }
 
 function mapNonIdleReason(status) {
+  if (status.recycleLocked || status.agentStatus === "recycle_locked") return "recycle_locked";
   if (status.busy) return "pane_busy";
   return status.agentStatus === "error" ? "terminal_error" : "no_idle_agent_terminal";
 }
 
-export function findHcTargetTerminal({ hcBin, hcTerminalName, cwd, platform, spawnImpl, agentKind }) {
-  const snapshot = probeHcSnapshot({ hcBin, cwd, spawnImpl });
+function buildRecycleLockedTarget(detail, fallbackTarget, statusOpts) {
+  const status = resolveHcTerminalStatus(detail, statusOpts);
+  return {
+    ok: false,
+    reason: "recycle_locked",
+    target: getHcTargetRef(detail) || fallbackTarget,
+    detail,
+    status,
+  };
+}
+
+function findLockedWorkspaceTerminal(snapshot, spec) {
+  const statusOpts = { hcBin: spec.hcBin, cwd: spec.cwd, spawnImpl: spec.spawnImpl, agentKind: spec.agentKind };
+  const lockedSnap = findRecycleLockedHcTerminal(snapshot, spec.cwd, spec.platform, spec.hcTerminalName);
+  if (lockedSnap) return buildRecycleLockedTarget(lockedSnap, spec.hcTerminalName || "", statusOpts);
+  const probeName = spec.hcTerminalName || spec.fallbackTargetName || "";
+  const lockedDetail = probePreferredHcRecycleLock({
+    hcBin: spec.hcBin,
+    targetName: probeName,
+    cwd: spec.cwd,
+    spawnImpl: spec.spawnImpl,
+  });
+  return lockedDetail ? buildRecycleLockedTarget(lockedDetail.detail, lockedDetail.target, statusOpts) : null;
+}
+
+function resolveMatchedHcTerminal(term, spec) {
+  const targetRef = getHcTargetRef(term);
+  const statusOpts = { hcBin: spec.hcBin, cwd: spec.cwd, spawnImpl: spec.spawnImpl, agentKind: spec.agentKind };
+  const detailRes = probeHcTerminalDetail({
+    hcBin: spec.hcBin,
+    target: targetRef,
+    cwd: spec.cwd,
+    spawnImpl: spec.spawnImpl,
+  });
+  if (!detailRes.ok) {
+    return isHcRecycleLocked(term)
+      ? buildRecycleLockedTarget(term, targetRef, statusOpts)
+      : { ok: false, reason: "hc_get_failed", target: targetRef };
+  }
+  const status = resolveHcTerminalStatus(detailRes.terminal, statusOpts);
+  if (status.idle) return { ok: true, target: targetRef, detail: detailRes.terminal, status };
+  return { ok: false, reason: mapNonIdleReason(status), target: targetRef, detail: detailRes.terminal, status };
+}
+
+function isDirectPreferredMatch(match, preferredName) {
+  if (!match.terminal) return false;
+  return !preferredName || matchesHcTerminalName(match.terminal, preferredName);
+}
+
+export function findHcTargetTerminal(spec) {
+  const snapshot = probeHcSnapshot({ hcBin: spec.hcBin, cwd: spec.cwd, spawnImpl: spec.spawnImpl });
   if (!snapshot.ok) return { ok: false, reason: "hc_unavailable" };
 
-  const match = matchHcWorkspaceTerminal(snapshot, cwd, platform, hcTerminalName);
-  if (!match.terminal) return { ok: false, reason: "no_matching_terminal" };
-
-  const targetRef = getHcTargetRef(match.terminal);
-  const detailRes = probeHcTerminalDetail({ hcBin, target: targetRef, cwd, spawnImpl });
-  const detail = detailRes.ok ? detailRes.terminal : match.terminal;
-  const status = resolveHcTerminalStatus(detail, { hcBin, cwd, spawnImpl, agentKind });
-  if (status.idle) return { ok: true, target: targetRef, detail, status };
-  return { ok: false, reason: mapNonIdleReason(status), target: targetRef, detail, status };
+  const match = matchHcWorkspaceTerminal(snapshot, spec.cwd, spec.platform, spec.hcTerminalName);
+  if (isDirectPreferredMatch(match, spec.hcTerminalName)) return resolveMatchedHcTerminal(match.terminal, spec);
+  const locked = findLockedWorkspaceTerminal(snapshot, spec);
+  if (locked) return locked;
+  return match.terminal
+    ? resolveMatchedHcTerminal(match.terminal, spec)
+    : { ok: false, reason: "no_matching_terminal" };
 }
 
 export function buildHcNativeRunArgs(spec) {
@@ -247,6 +300,8 @@ async function reclaimStaleShellIfPresent(ctx, hcBin, targetName) {
       error: `Failed to inspect existing herdr-core terminal "${targetName}" before launch.`,
     });
   }
+  const recycleLock = readHcRecycleLock(detailRes.terminal);
+  if (recycleLock) return { ok: false, deferred: true, reason: "recycle_locked", recycleLock };
   if (isHcTerminalExited(detailRes)) return removeStaleTerminal(ctx, hcBin, targetName);
   if (!isBareShellHcTerminal(detailRes.terminal)) {
     return failHcAutostart(ctx, {
@@ -328,14 +383,23 @@ async function attemptHcAutostart(ctx, initialTarget, hcBin) {
       result: buildAutostartDryRunResult(ctx, buildHcDryRunAutostartPlan(ctx, hcBin, targetName, agentKind)),
     };
   }
+  const preLocked = probePreferredHcRecycleLock({ hcBin, targetName, cwd: ctx.cwd, spawnImpl: ctx.spawnImpl });
+  if (preLocked)
+    return { outcome: "deferred", reason: "recycle_locked", extra: { recycleLock: preLocked.recycleLock } };
   recordAutostartAttemptTimestamp(ctx);
   const extCmd = resolveExternalCmd(ctx.opts, ctx.config);
   const res = extCmd
     ? await runHcExternalAutostart(ctx, hcBin, targetName, agentKind)
     : await runHcNativeAutostart(ctx, hcBin, targetName, agentKind);
-  return res.ok
-    ? { outcome: "woken", target: res.target, autostartMeta: res.autostartMeta }
-    : { outcome: "result", result: res.failure };
+  if (res.ok) return { outcome: "woken", target: res.target, autostartMeta: res.autostartMeta };
+  if (res.deferred) {
+    return {
+      outcome: "deferred",
+      reason: res.reason,
+      extra: res.recycleLock ? { recycleLock: res.recycleLock } : {},
+    };
+  }
+  return { outcome: "result", result: res.failure };
 }
 
 function buildHcDeferredOutput(ctx, reason, extra) {
@@ -357,7 +421,9 @@ function buildHcDeferredOutput(ctx, reason, extra) {
 }
 
 async function handleMissingHcTerminal(ctx, reason, extra = {}) {
-  if (!ctx.opts.herdrFallbackNotify) return buildHcDeferredOutput(ctx, reason, extra);
+  if (reason === "recycle_locked" || !ctx.opts.herdrFallbackNotify) {
+    return buildHcDeferredOutput(ctx, reason, extra);
+  }
   const fallback = await emitNotifyResult({ ...ctx, fresh: ctx.batch, seenList: ctx.activeSeenList });
   if (fallback.output) {
     fallback.output.hcFallbackReason = reason;
@@ -464,19 +530,26 @@ function executeHcSend({ ctx, hcBin, target, promptSpec, autostartMeta }) {
   return persistAndBuildHcSuccess({ ctx, target, promptSpec, autostartMeta });
 }
 
+function buildDeferredExtra(ctx, initialTarget, wake) {
+  const extra = {};
+  if (initialTarget.status?.recycleLock) extra.recycleLock = initialTarget.status.recycleLock;
+  if (ctx.opts.herdrAutostart && wake.skipReason) extra.autostartSkippedReason = wake.skipReason;
+  return extra;
+}
+
 async function resolveOrWakeHcTerminal(ctx, hcBin, initialTarget) {
   if (initialTarget.ok) return { ok: true, target: initialTarget, autostartMeta: null };
   const wake = await attemptHcAutostart(ctx, initialTarget, hcBin);
   if (wake.outcome === "woken") return { ok: true, target: wake.target, autostartMeta: wake.autostartMeta };
   if (wake.outcome === "result") return { ok: false, result: wake.result };
   if (wake.outcome === "deferred") {
-    return {
-      ok: false,
-      result: await handleMissingHcTerminal(ctx, wake.reason, { nextAllowedInMs: wake.nextAllowedInMs }),
-    };
+    const deferredExtra = wake.extra || { nextAllowedInMs: wake.nextAllowedInMs };
+    return { ok: false, result: await handleMissingHcTerminal(ctx, wake.reason, deferredExtra) };
   }
-  const extra = ctx.opts.herdrAutostart && wake.skipReason ? { autostartSkippedReason: wake.skipReason } : {};
-  return { ok: false, result: await handleMissingHcTerminal(ctx, initialTarget.reason, extra) };
+  return {
+    ok: false,
+    result: await handleMissingHcTerminal(ctx, initialTarget.reason, buildDeferredExtra(ctx, initialTarget, wake)),
+  };
 }
 
 export async function runHcMode(ctx) {
@@ -487,6 +560,7 @@ export async function runHcMode(ctx) {
   const initialTarget = findHcTargetTerminal({
     hcBin,
     hcTerminalName: resolvePreferredHcName(ctx.opts, ctx.config),
+    fallbackTargetName: resolveLaunchHcName(ctx.opts, ctx.config),
     cwd: ctx.cwd,
     platform: ctx.platform,
     spawnImpl: ctx.spawnImpl,

@@ -22,11 +22,13 @@ const HC_STATUS_LABELS = {
   done: "HC_IDLE",
   error: "HC_ERROR",
   exited: "HC_EXITED",
+  recycle_locked: "HC_RECYCLE_LOCKED",
 };
 const KIND_ALIASES = { agy: "agy", antigravity: "agy", omp: "omp", "oh-my-pi": "omp", pi: "omp" };
 const HC_IDLE_STATES = new Set(["idle", "done"]);
 const HC_BUSY_STATES = new Set(["working", "blocked"]);
 export const HC_PRESERVED_LABEL_KEYS = Object.freeze(["agent", "tier", "factory", "herdr.space", "herdr.tab"]);
+export const HC_RECYCLE_LOCK_LABEL = "recycle_lock";
 const HC_PRESERVED_LABEL_SET = new Set(HC_PRESERVED_LABEL_KEYS);
 const HC_SPACE_LABEL_KEYS = new Set(["herdr.space", "herdr.tab"]);
 const SHELL_PROC_NAMES = new Set(["bash", "sh", "zsh", "fish", "dash", "pwsh", "powershell", "cmd"]);
@@ -222,6 +224,65 @@ export function matchHcWorkspaceTerminal(snapshot, workspaceDir, platform = proc
     : { available: true, status: "HC_NONE", terminal: null };
 }
 
+function findArrayHcLabelValue(rawLabels, prefix) {
+  let found = "";
+  for (const item of rawLabels) {
+    const text = String(item ?? "");
+    if (text.startsWith(prefix)) found = text.slice(prefix.length).trim();
+  }
+  return found;
+}
+
+function findObjectHcLabelValue(rawLabels, targetKey) {
+  const raw = rawLabels[targetKey];
+  return raw == null ? "" : String(raw).trim();
+}
+
+function findRawHcLabelValue(rawLabels, targetKey) {
+  if (!rawLabels || typeof rawLabels !== "object") return "";
+  return Array.isArray(rawLabels)
+    ? findArrayHcLabelValue(rawLabels, `${targetKey}=`)
+    : findObjectHcLabelValue(rawLabels, targetKey);
+}
+
+export function readHcRecycleLock(detail) {
+  return findRawHcLabelValue(detail?.labels, HC_RECYCLE_LOCK_LABEL);
+}
+
+export function isHcRecycleLocked(detail) {
+  return readHcRecycleLock(detail).length > 0;
+}
+
+export function matchesHcTerminalName(term, preferredName) {
+  const cleanName = String(preferredName || "").trim();
+  return Boolean(cleanName) && matchesTerminalName(term, cleanName);
+}
+
+function buildPreferredLockResult(detail, cleanName) {
+  const recycleLock = readHcRecycleLock(detail);
+  return recycleLock ? { target: getHcTargetRef(detail) || cleanName, detail, recycleLock } : null;
+}
+
+export function probePreferredHcRecycleLock({ hcBin, targetName, cwd, spawnImpl }) {
+  const cleanName = String(targetName || "").trim();
+  if (!cleanName) return null;
+  const detailRes = probeHcTerminalDetail({ hcBin, target: cleanName, cwd, spawnImpl });
+  return detailRes.ok ? buildPreferredLockResult(detailRes.terminal, cleanName) : null;
+}
+
+function pickLockedTerminal(locked, workspaceDir, platform, preferredName) {
+  const byName = locked.find((t) => matchesHcTerminalName(t, preferredName));
+  if (byName) return byName;
+  const byDir = findTerminalsByCwd(locked, workspaceDir, platform);
+  return byDir[0] || null;
+}
+
+export function findRecycleLockedHcTerminal(snapshot, workspaceDir, platform = process.platform, preferredName = "") {
+  if (!snapshot?.ok || !Array.isArray(snapshot.terminals)) return null;
+  const locked = snapshot.terminals.filter(isHcRecycleLocked);
+  return locked.length > 0 ? pickLockedTerminal(locked, workspaceDir, platform, preferredName) : null;
+}
+
 export function getHcTargetRef(term) {
   const name = String(term?.name || "").trim();
   return name || String(term?.address || "").trim();
@@ -265,15 +326,18 @@ function isPlainShellForeground(detail) {
   return Boolean(fg) && SHELL_PROC_NAMES.has(fg);
 }
 
-function buildStatusResult(agentStatus, agentKind, reported) {
-  return {
+function buildStatusResult(agentStatus, agentKind, reported, extra = null) {
+  const res = {
     agentStatus,
     agentKind,
     reported,
     runState: formatHcRunState(agentStatus),
     idle: HC_IDLE_STATES.has(agentStatus),
     busy: HC_BUSY_STATES.has(agentStatus),
+    recycleLocked: agentStatus === "recycle_locked",
   };
+  if (extra?.recycleLock) res.recycleLock = extra.recycleLock;
+  return res;
 }
 
 function resolveUnreportedHcStatus(detail, opts, agentKind) {
@@ -305,6 +369,10 @@ function readReportedState(detail) {
 
 export function resolveHcTerminalStatus(detail, opts = {}) {
   const agentKind = detectHcAgentKind(detail, opts.agentKind || "");
+  const recycleLock = readHcRecycleLock(detail);
+  if (recycleLock) {
+    return buildStatusResult("recycle_locked", agentKind, Boolean(detail?.reported), { recycleLock });
+  }
   if (isExitedDetail(detail)) return buildStatusResult("exited", agentKind, Boolean(detail?.reported));
   const reportedState = readReportedState(detail);
   if (reportedState) return buildStatusResult(reportedState, agentKind, true);
@@ -424,5 +492,6 @@ function isUnreportedLiveShell(detail) {
 
 export function isBareShellHcTerminal(detail) {
   if (!detail || typeof detail !== "object") return false;
+  if (isHcRecycleLocked(detail)) return false;
   return isUnreportedLiveShell(detail) && !detectHcAgentKind(detail) && !hasBusyAgentTitle(detail);
 }

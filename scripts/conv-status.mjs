@@ -26,11 +26,13 @@ import { getConversation, isConversationBusy, listConversations, resolveConversa
 import { executeSurfaceDispatch, failDispatch } from "./conv-dispatch.mjs";
 import { DEFAULT_RECYCLE_MIN_RSS_MIB, executeHerdrRecycle, VALID_RESUME_MODES } from "./conv-recycle.mjs";
 import {
+  findRecycleLockedHcTerminal,
   getHcTargetRef,
   matchHcWorkspaceTerminal,
   probeHcProcessMetrics,
   probeHcSnapshot,
   probeHcTerminalDetail,
+  readHcRecycleLock,
   resolveHcTerminalStatus,
 } from "./hc-surface.mjs";
 import {
@@ -659,13 +661,24 @@ function attachHcRowMetrics(base, status, proc, warnMiB) {
 function buildHcBaseCells(target, status, detail) {
   const base = { active_conv: target || "-", runState: status.runState, updated: "-" };
   if (typeof detail?.turn === "number") base.hc_turn = detail.turn;
+  if (status.recycleLock) base.recycle_lock = status.recycleLock;
   return base;
 }
 
 function buildHcSurfaceCells(ws, probes, platform) {
   const dir = ws.config.workspaceDir || ws.workspaceKey;
-  const match = matchHcWorkspaceTerminal(probes.hc, dir, platform, ws.config.hcTerminalName || "");
-  if (!match.terminal) return { active_conv: "-", runState: match.status, updated: "-" };
+  const preferredName = ws.config.hcTerminalName || "";
+  const match = matchHcWorkspaceTerminal(probes.hc, dir, platform, preferredName);
+  if (!match.terminal) {
+    const locked = findRecycleLockedHcTerminal(probes.hc, dir, platform, preferredName);
+    if (!locked) return { active_conv: "-", runState: match.status, updated: "-" };
+    return {
+      active_conv: getHcTargetRef(locked) || "-",
+      runState: "HC_RECYCLE_LOCKED",
+      updated: "-",
+      recycle_lock: readHcRecycleLock(locked),
+    };
+  }
 
   const target = getHcTargetRef(match.terminal);
   const hcOpts = probes.hcProcOpts || {};

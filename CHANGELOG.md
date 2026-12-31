@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.10.2
+
+- **Honored `herdr-core` `labels.recycle_lock` across `mail-watcher.mjs` and `conv-status.mjs` (`scripts/hc-surface.mjs`, `scripts/cli-surface.mjs`, `scripts/watcher-hc.mjs`, `scripts/watcher-herdr-autostart.mjs`, `scripts/hc-recycle.mjs`, `scripts/conv-dispatch.mjs`, `scripts/conv-status.mjs`):**
+  - Added `readHcRecycleLock`, `isHcRecycleLocked`, and `findRecycleLockedHcTerminal` in `scripts/hc-surface.mjs` (re-exported via `scripts/cli-surface.mjs`), mapping non-empty `labels.recycle_lock` (object or `key=value` array form) to `agentStatus: "recycle_locked"` / `runState: "HC_RECYCLE_LOCKED"` while treating cleared or whitespace-only values (`""`) as unlocked.
+  - Updated `watcher-hc.mjs` and `watcher-herdr-autostart.mjs` to defer delivery (`status: "hc_deferred"`, `reason: "recycle_locked"`) whenever a live or exited workspace terminal carries a non-empty `recycle_lock` — skipping `hc send` (`--herdr-submit` / `--herdr-fyi-submit`), skipping `--herdr-autostart` / stale-shell reclaim (`hc kill` / `hc rm` / `hc run`), and preserving `seenIds` (even with `--herdr-fallback-notify`) so the next poll delivers pending messages cleanly once the lock clears.
+  - Updated `hc-recycle.mjs`, `conv-dispatch.mjs`, and `conv-status.mjs` so `conv-status status` surfaces `HC_RECYCLE_LOCKED` + `recycle_lock`, `conv-status dispatch` fails closed with `reason: "recycle_locked"`, and `conv-status recycle` refuses both live and exited locked terminals with `reason: "refused_recycle_locked"` to prevent dual-recycler collisions.
+
 ## 1.10.1
 
 - **Aligned native `Stop` hook with `agy 1.6.7` `hooks.md` and raised hook timeout headroom (`scripts/mail-format.mjs`, `scripts/inbox-guard.mjs`, `hooks.json`):**
