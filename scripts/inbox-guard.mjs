@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildActionableSignature,
   buildInjectStepsResponse,
-  buildStopBlockResponse,
+  buildStopContinueResponse,
   classifyInbox,
   DEFAULT_HOOK_TIMEOUT_MS,
   fetchInbox,
@@ -35,6 +35,21 @@ import {
   resolveTranscriptPath,
   writeFileAtomic,
 } from "./mail-lib.mjs";
+
+const COMPACT_CMD_RE = /^\/compact(?:\s|$)/i;
+
+function isCompactUserInput(raw) {
+  let text = String(raw ?? "").trim();
+  if (text.startsWith("<USER_REQUEST>")) text = text.slice("<USER_REQUEST>".length).trim();
+  if (text.endsWith("</USER_REQUEST>")) text = text.slice(0, -"</USER_REQUEST>".length).trim();
+  return COMPACT_CMD_RE.test(text);
+}
+
+function isStopContinuationOrCompact(payload) {
+  if (payload?.continuationActive === true) return true;
+  if (Number(payload?.executionNum) > 0) return true;
+  return isCompactUserInput(payload?.lastUserInput);
+}
 
 function saveStateSafe(statePath, next) {
   if (!statePath) return;
@@ -135,6 +150,7 @@ export async function handlePreInvocation(payload, env = process.env, opts = {})
  */
 export async function handleStop(payload, env = process.env, opts = {}) {
   if (isSubagentPayload(payload)) return {};
+  if (isStopContinuationOrCompact(payload)) return {};
   const transcriptPath = resolveTranscriptPath(payload);
   if (transcriptPath && isSubagentTranscript(transcriptPath)) {
     return {};
@@ -188,7 +204,7 @@ export async function handleStop(payload, env = process.env, opts = {}) {
   }
 
   if (!stopSig || stopSig === prevStopSig) return {};
-  return buildStopBlockResponse(formatStopAckMessage(config, classified.unacked));
+  return buildStopContinueResponse(formatStopAckMessage(config, classified.unacked));
 }
 
 export async function runCli(modeArg = process.argv[2] || "pre-invocation") {
