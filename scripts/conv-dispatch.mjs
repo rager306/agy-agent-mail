@@ -17,7 +17,7 @@ import {
   isUnsupportedWinCmdShim,
 } from "./cli-surface.mjs";
 import { createConversation, resolveConversationEnv } from "./conv-client.mjs";
-import { runHcCmd } from "./hc-surface.mjs";
+import { normalizeHcLaunchName, runHcCmd } from "./hc-surface.mjs";
 import { DEFAULT_HC_BIN, fetchInbox, normalizeSurface, redactSecretsSingleLine } from "./mail-lib.mjs";
 import { applyExecutionGate, buildDispatchArgv, buildDispatchPrompt, summarizeMessage } from "./watcher-args.mjs";
 import { checkCliServerPreflight } from "./watcher-cli-server.mjs";
@@ -404,6 +404,7 @@ function locateCliHcTarget(ctx, opts, hcBin) {
   const found = findHcTargetTerminal({
     hcBin,
     hcTerminalName: opts.hcTerminalName || ctx.wsConfig.hcTerminalName || "",
+    fallbackTargetName: normalizeHcLaunchName(ctx.wsConfig.agent, "worker"),
     cwd: resolveWorkspaceCwd(ctx),
     platform: resolvePlatform(ctx),
     spawnImpl: resolveSpawn(ctx),
@@ -411,7 +412,9 @@ function locateCliHcTarget(ctx, opts, hcBin) {
   });
   if (found.ok) return { ok: true, target: found.target };
   const reason = found.reason === "pane_busy" ? "deferred_busy" : found.reason;
-  return { ok: false, error: failDispatch(reason, { surface: "cli-hc", workspace: ctx.ws.workspaceKey }) };
+  const extra = { surface: "cli-hc", workspace: ctx.ws.workspaceKey };
+  if (found.status?.recycleLock) extra.recycleLock = found.status.recycleLock;
+  return { ok: false, error: failDispatch(reason, extra) };
 }
 
 function executeCliHcSend({ ctx, hcBin, target, argv, message }) {

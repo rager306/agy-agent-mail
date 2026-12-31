@@ -111,6 +111,7 @@ function isManualBootBlocked(opts, config) {
 function checkAutostartPreconditions(ctx, target) {
   if (!isAutostartEnabled(ctx.opts)) return { decision: "skip", reason: "disabled" };
   if (target.reason === "pane_busy") return { decision: "skip", reason: "pane_busy" };
+  if (target.reason === "recycle_locked") return { decision: "skip", reason: "recycle_locked" };
   if (isFyiOnlyBatch(ctx.batch)) return { decision: "skip", reason: "fyi_not_actionable" };
   if (!hasEligibleActionableMessage(ctx.batch, ctx.opts, ctx.config)) {
     return { decision: "skip", reason: "not_authorized_actionable" };
