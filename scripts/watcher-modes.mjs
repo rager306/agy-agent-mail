@@ -6,36 +6,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import {
-  buildHerdrSessionArgs,
-  extractHeadlessConversationId,
-  isOmpHerdrAgent,
-  isUnsupportedWinCmdShim,
-  probeHerdrSnapshot,
-  probeOmpPaneScreenBusy,
-  resolveHerdrAgentStatus,
-} from "./cli-surface.mjs";
+import { extractHeadlessConversationId } from "./cli-surface.mjs";
 import { evaluateWatcherTriage, resolveWatcherDecisionEnabled } from "./mail-decision.mjs";
-import {
-  normalizeWorkspacePath,
-  redactSecretsSingleLine,
-  replyMessage,
-  resolveGitWorktreeParent,
-  sanitizeId,
-  sanitizeSingleLine,
-  sendMessage,
-} from "./mail-lib.mjs";
-import {
-  buildDispatchArgv,
-  buildDispatchPrompt,
-  buildHerdrFyiPrompt,
-  isAutonomousGoBatch,
-  isFyiOnlyBatch,
-  MAX_DISPATCH_IDS,
-  normalizeSeenIds,
-  summarizeMessage,
-} from "./watcher-args.mjs";
-import { attemptHerdrAutostart } from "./watcher-herdr-autostart.mjs";
+import { redactSecretsSingleLine, replyMessage, sanitizeId, sanitizeSingleLine, sendMessage } from "./mail-lib.mjs";
+import { buildDispatchArgv, MAX_DISPATCH_IDS, normalizeSeenIds, summarizeMessage } from "./watcher-args.mjs";
 import {
   buildNotifyEvent,
   checkRateLimit,
@@ -47,98 +21,6 @@ import {
 } from "./watcher-state.mjs";
 
 const WIN_CMD_SHIM_RE = /\.(?:cmd|bat)$/i;
-const HERDR_IDLE_STATUSES = new Set(["idle", "done"]);
-const HERDR_BUSY_STATUSES = new Set(["working", "blocked"]);
-
-function isRootDirectory(normPath) {
-  return normPath === "/" || /^[a-z]:$/i.test(normPath);
-}
-
-function isNestedWorkspaceDir(paneDir, targetDir) {
-  if (isRootDirectory(paneDir) || isRootDirectory(targetDir)) return false;
-  return paneDir.startsWith(`${targetDir}/`) || targetDir.startsWith(`${paneDir}/`);
-}
-
-function getPaneDirs(pane, platform) {
-  return [pane.foreground_cwd, pane.cwd].map((d) => normalizeWorkspacePath(String(d || ""), platform)).filter(Boolean);
-}
-
-function matchPanesByWorkspace(allPanes, cwd, platform) {
-  const targets = [
-    normalizeWorkspacePath(cwd, platform),
-    normalizeWorkspacePath(resolveGitWorktreeParent(cwd), platform),
-  ].filter(Boolean);
-
-  const exact = [];
-  const nested = [];
-  for (const pane of allPanes) {
-    const paneDirs = getPaneDirs(pane, platform);
-    if (paneDirs.some((d) => targets.includes(d))) exact.push(pane);
-    else if (paneDirs.some((d) => targets.some((t) => isNestedWorkspaceDir(d, t)))) nested.push(pane);
-  }
-  return exact.length > 0 ? exact : nested;
-}
-
-function isOmpScreenBusyForCandidate(pane, probeCtx) {
-  if (!isOmpHerdrAgent(pane?.agent)) return false;
-  const check = probeOmpPaneScreenBusy({
-    herdrBin: probeCtx.herdrBin,
-    herdrSession: String(pane.herdr_session || probeCtx.herdrSession || "").trim(),
-    paneId: pane.pane_id,
-    cwd: probeCtx.cwd,
-    spawnImpl: probeCtx.spawnImpl,
-  });
-  return check.busy === true;
-}
-
-function selectIdleOrReportReason(matched, probeCtx) {
-  const fallbackSession = probeCtx?.herdrSession || "";
-  const idle = matched
-    .filter((p) => HERDR_IDLE_STATUSES.has(resolveHerdrAgentStatus(p)))
-    .sort((a, b) => Number(Boolean(b.focused)) - Number(Boolean(a.focused)));
-
-  let ompScreenBusy = false;
-  for (const pane of idle) {
-    if (isOmpScreenBusyForCandidate(pane, probeCtx)) {
-      ompScreenBusy = true;
-      continue;
-    }
-    return { ok: true, pane, herdrSession: String(pane.herdr_session || fallbackSession || "").trim() };
-  }
-  const busy = ompScreenBusy || matched.some((p) => HERDR_BUSY_STATUSES.has(resolveHerdrAgentStatus(p)));
-  return {
-    ok: false,
-    reason: busy ? "pane_busy" : "no_idle_agent_pane",
-    matchedPaneIds: matched.map((p) => p.pane_id),
-    matchedPanes: matched,
-  };
-}
-
-export function findHerdrTargetPane({ herdrBin, herdrSession, herdrPane, cwd, platform, spawnImpl }) {
-  const snapshot = probeHerdrSnapshot({ herdrBin, herdrSession, cwd, spawnImpl });
-  if (!snapshot.ok) return { ok: false, reason: "herdr_unavailable" };
-  if (snapshot.panes.length === 0) return { ok: false, reason: "no_matching_pane" };
-
-  const matched = herdrPane
-    ? snapshot.panes.filter((p) => p.pane_id === herdrPane)
-    : matchPanesByWorkspace(snapshot.panes, cwd, platform);
-  if (matched.length === 0) return { ok: false, reason: "no_matching_pane" };
-  return selectIdleOrReportReason(matched, { herdrBin, herdrSession, cwd, spawnImpl });
-}
-
-function sendHerdrToastSafe({ herdrBin, herdrSession, cwd, title, body, spawnImpl }) {
-  try {
-    const res = execSyncSafe(spawnImpl, {
-      bin: herdrBin,
-      args: buildHerdrSessionArgs(herdrSession, ["notification", "show", title, "--body", body]),
-      cwd,
-      timeout: 3_000,
-    });
-    return { sent: !res?.error && res?.status === 0 };
-  } catch {
-    return { sent: false };
-  }
-}
 
 function runGitSafe(spawnImpl, args, cwd) {
   return execSyncSafe(spawnImpl, { bin: "git", args, cwd, timeout: 15_000 });
@@ -260,14 +142,17 @@ async function reportDispatchFailure(ctx) {
   return fallback || { delivered: false, method: "reply_message", tag, error: replyRes.error };
 }
 
+function classifyTriagedVerdict(buckets, m, verdict) {
+  if (verdict === "blocked_injection") buckets.blocked.push(m);
+  else if (verdict === "ignore") buckets.ignored.push(m);
+  else if (verdict === "notify_only") buckets.notifyOnly.push(m);
+  else buckets.proceed.push(m);
+}
+
 function partitionTriagedMessages(triageSlice, resultsById) {
   const buckets = { blocked: [], ignored: [], notifyOnly: [], proceed: [] };
   for (const m of triageSlice) {
-    const verdict = resultsById.get(String(m.id))?.verdict;
-    if (verdict === "blocked_injection") buckets.blocked.push(m);
-    else if (verdict === "ignore") buckets.ignored.push(m);
-    else if (verdict === "notify_only") buckets.notifyOnly.push(m);
-    else buckets.proceed.push(m);
+    classifyTriagedVerdict(buckets, m, resultsById.get(String(m.id))?.verdict);
   }
   return buckets;
 }
@@ -440,225 +325,6 @@ export async function runDecisionTriageStep(ctx) {
 
   const buckets = partitionTriagedMessages(triageSlice, triage.resultsById);
   return applyExecModeTriageBuckets(ctx, buckets, triageSummary);
-}
-
-function buildHerdrDeferredResult(ctx, reason, extra = {}) {
-  return {
-    silent: false,
-    status: "herdr_deferred",
-    output: {
-      event: "agent_mail_herdr_deferred",
-      reason,
-      agent: ctx.config.agent,
-      hubProject: ctx.config.hubProject,
-      count: ctx.summaries.length,
-      ...extra,
-      ...ctx.triageExtras,
-      messages: ctx.summaries,
-    },
-    exitCode: 0,
-  };
-}
-
-async function handleMissingHerdrPane(ctx, reason, extra = {}) {
-  if (!ctx.opts.herdrFallbackNotify) return buildHerdrDeferredResult(ctx, reason, extra);
-  const fallback = await emitNotifyResult({ ...ctx, fresh: ctx.batch, seenList: ctx.activeSeenList });
-  if (fallback.output) {
-    fallback.output.herdrFallbackReason = reason;
-    Object.assign(fallback.output, extra, ctx.triageExtras);
-  }
-  return fallback;
-}
-
-function resolveHerdrAction(opts, isFyi) {
-  if (!opts.herdrSubmit) return "stage";
-  return isFyi ? "fyi_submit" : "submit";
-}
-
-function buildHerdrCommand({ opts, paneId, promptText, herdrSession = "", isFyi = false }) {
-  const action = resolveHerdrAction(opts, isFyi);
-  const subargs = opts.herdrSubmit
-    ? ["agent", "prompt", paneId, promptText]
-    : ["pane", "send-text", paneId, promptText];
-  return { action, argv: buildHerdrSessionArgs(herdrSession, subargs) };
-}
-
-function buildHerdrFailureResult(info) {
-  const { action, paneId, herdrSession, toast, run, summaries } = info;
-  const output = {
-    event: "agent_mail_herdr_failed",
-    action,
-    paneId,
-    toastSent: toast.sent,
-    exitStatus: run?.status ?? null,
-    error: extractRedactedRunTail(run, 240) || null,
-    messages: summaries,
-  };
-  if (herdrSession) output.herdrSession = herdrSession;
-  return { silent: false, status: "herdr_failed", output, exitCode: 1 };
-}
-
-function buildHerdrDryRunResult(ctx, paneId, cmd, herdrSession = "") {
-  const output = {
-    event: "agent_mail_herdr_dry_run",
-    action: cmd.action,
-    paneId,
-    bin: ctx.opts.herdrBin,
-    argv: cmd.argv,
-    ...ctx.triageExtras,
-    messages: ctx.summaries,
-  };
-  if (cmd.autonomous) output.autonomous = true;
-  if (herdrSession) output.herdrSession = herdrSession;
-  return { silent: false, status: "dry_run_herdr", output, exitCode: 0 };
-}
-
-const HERDR_SUCCESS_META = {
-  stage: { event: "agent_mail_herdr_staged", status: "herdr_staged" },
-  submit: { event: "agent_mail_herdr_submitted", status: "herdr_submitted" },
-  fyi_submit: { event: "agent_mail_herdr_fyi_submitted", status: "herdr_fyi_submitted" },
-};
-
-function persistAndBuildHerdrSuccess({
-  ctx,
-  paneId,
-  action,
-  autonomous = false,
-  toast,
-  herdrSession = "",
-  autostartMeta = null,
-}) {
-  const isSubmit = ctx.opts.herdrSubmit;
-  const nextHistory = isSubmit ? [...ctx.prevDispatches, ctx.now] : ctx.prevDispatches;
-  const patch = { seenIds: ctx.nextSeen, dispatchHistory: nextHistory, lastPollTs: ctx.now };
-  if (isSubmit) patch.lastDispatchTs = ctx.now;
-  saveWatcherState(ctx.statePath, ctx.prev, patch, ctx.lockFence || null);
-  const meta = HERDR_SUCCESS_META[action] || HERDR_SUCCESS_META.stage;
-  const output = {
-    event: meta.event,
-    action,
-    paneId,
-    toastSent: toast.sent,
-    ...ctx.triageExtras,
-    messages: ctx.summaries,
-  };
-  if (autonomous) output.autonomous = true;
-  if (herdrSession) output.herdrSession = herdrSession;
-  if (autostartMeta) output.autostart = autostartMeta;
-  return { silent: false, status: meta.status, output, exitCode: 0 };
-}
-
-function sendHerdrSummaryToast(ctx, herdrSession = "") {
-  const { opts, config, cwd, summaries, spawnImpl } = ctx;
-  const body = `${summaries.length} new: ${summaries.map((m) => `#${m.id} (${m.from})`).join(", ")}`;
-  return sendHerdrToastSafe({
-    herdrBin: opts.herdrBin,
-    herdrSession,
-    cwd,
-    title: `Agent Mail (${config.agent})`,
-    body,
-    spawnImpl,
-  });
-}
-
-function buildHerdrCmdShimError(herdrBin, summaries) {
-  return {
-    silent: false,
-    status: "herdr_failed",
-    output: {
-      event: "agent_mail_herdr_failed",
-      reason: "unsupported_cmd_shim",
-      bin: herdrBin,
-      hint: "Pass an .exe binary path to --herdr-bin on Windows (cmd/bat shims are blocked under shell: false).",
-      messages: summaries,
-    },
-    exitCode: 1,
-  };
-}
-
-function checkHerdrPreconditions(ctx) {
-  const { opts, platform, summaries } = ctx;
-  if (opts.herdrSubmit) {
-    const rl = checkRateLimit({ ...ctx, cooldownMs: opts.cooldownMs, maxPerHour: opts.maxPerHour });
-    if (rl.limited) return rl.result;
-  }
-  if (isUnsupportedWinCmdShim(platform, opts.herdrBin)) return buildHerdrCmdShimError(opts.herdrBin, summaries);
-  return null;
-}
-
-function resolvePreferredSession(primary, fallback) {
-  return primary || fallback || "";
-}
-
-function executeHerdrDelivery({ ctx, paneId, herdrSession, cmd, autostartMeta = null }) {
-  const toast = sendHerdrSummaryToast(ctx, herdrSession);
-  const run = execSyncSafe(ctx.spawnImpl, { bin: ctx.opts.herdrBin, args: cmd.argv, cwd: ctx.cwd, timeout: 15_000 });
-  if (run?.error || run?.status !== 0) {
-    return buildHerdrFailureResult({
-      action: cmd.action,
-      paneId,
-      herdrSession,
-      toast,
-      run,
-      summaries: ctx.summaries,
-    });
-  }
-  return persistAndBuildHerdrSuccess({
-    ctx,
-    paneId,
-    action: cmd.action,
-    autonomous: cmd.autonomous === true,
-    toast,
-    herdrSession,
-    autostartMeta,
-  });
-}
-
-function resolveHerdrPromptSpec(opts, config, batch) {
-  const isFyi = Boolean(opts.herdrSubmit && opts.herdrFyiSubmit && isFyiOnlyBatch(batch));
-  const autonomous = !isFyi && isAutonomousGoBatch(batch, config, opts);
-  const promptText = isFyi ? buildHerdrFyiPrompt(config, batch) : buildDispatchPrompt(config, batch, opts);
-  return { isFyi, autonomous, promptText };
-}
-
-async function resolveOrWakeHerdrTarget(ctx, target, requestedSession) {
-  if (target.ok) return { ok: true, target, autostartMeta: null };
-  const wake = await attemptHerdrAutostart(ctx, target, requestedSession, findHerdrTargetPane);
-  if (wake.outcome === "woken") return { ok: true, target: wake.target, autostartMeta: wake.autostartMeta };
-  if (wake.outcome === "result") return { ok: false, result: wake.result };
-  if (wake.outcome === "deferred") {
-    return {
-      ok: false,
-      result: await handleMissingHerdrPane(ctx, wake.reason, { nextAllowedInMs: wake.nextAllowedInMs }),
-    };
-  }
-  const extra = ctx.opts.herdrAutostart && wake.skipReason ? { autostartSkippedReason: wake.skipReason } : {};
-  return { ok: false, result: await handleMissingHerdrPane(ctx, target.reason, extra) };
-}
-
-export async function runHerdrMode(ctx) {
-  const early = checkHerdrPreconditions(ctx);
-  if (early) return early;
-
-  const { opts, config, cwd, platform, spawnImpl, batch } = ctx;
-  const requestedSession = resolvePreferredSession(opts.herdrSession, config.herdrSession);
-  const initialTarget = findHerdrTargetPane({
-    herdrBin: opts.herdrBin,
-    herdrSession: requestedSession,
-    herdrPane: opts.herdrPane,
-    cwd,
-    platform,
-    spawnImpl,
-  });
-  const resolved = await resolveOrWakeHerdrTarget(ctx, initialTarget, requestedSession);
-  if (!resolved.ok) return resolved.result;
-
-  const paneId = resolved.target.pane.pane_id;
-  const herdrSession = resolvePreferredSession(resolved.target.herdrSession, requestedSession);
-  const { isFyi, autonomous, promptText } = resolveHerdrPromptSpec(opts, config, batch);
-  const cmd = { ...buildHerdrCommand({ opts, paneId, promptText, herdrSession, isFyi }), autonomous };
-  if (opts.dryRun) return buildHerdrDryRunResult(ctx, paneId, cmd, herdrSession);
-  return executeHerdrDelivery({ ctx, paneId, herdrSession, cmd, autostartMeta: resolved.autostartMeta });
 }
 
 function resolveDispatchWorktree(ctx) {

@@ -23,6 +23,7 @@ import {
   probeHcSnapshot,
   probeHcTerminalDetail,
   probePreferredHcRecycleLock,
+  readHcConversationLabel,
   readHcRecycleLock,
   resolveHcTerminalStatus,
   runHcCmd,
@@ -158,19 +159,27 @@ export function buildHcNativeRunArgs(spec) {
   });
 }
 
-function buildNativeArgsForCtx(ctx, targetName, agentKind) {
+function resolveResumeSpec(ctx, observedConvId) {
+  const configuredMode = firstNonEmpty(ctx.opts.bootResumeMode, ctx.config.bootResumeMode, "auto");
+  if (configuredMode !== "fresh" && observedConvId) {
+    return { bootResumeMode: "conversation", convId: observedConvId };
+  }
+  return {
+    bootResumeMode: configuredMode,
+    convId: firstNonEmpty(ctx.opts.conversationAnchorId, ctx.config.conversationAnchorId),
+  };
+}
+
+function buildNativeArgsForCtx(ctx, targetName, agentKind, observedConvId = "") {
   const bootTier = firstNonEmpty(ctx.opts.bootTier, ctx.config.bootTier);
-  const labels = buildHcWorkspaceLabels({
-    wsConfig: ctx.config,
-    bootTier,
-    includeSpaceLabels: true,
-  });
+  const labels = buildHcWorkspaceLabels({ wsConfig: ctx.config, bootTier, includeSpaceLabels: true });
+  const resume = resolveResumeSpec(ctx, observedConvId);
   return buildHcNativeRunArgs({
     name: targetName,
     cwd: ctx.cwd,
     agentKind,
-    bootResumeMode: firstNonEmpty(ctx.opts.bootResumeMode, ctx.config.bootResumeMode, "auto"),
-    convId: firstNonEmpty(ctx.opts.conversationAnchorId, ctx.config.conversationAnchorId),
+    bootResumeMode: resume.bootResumeMode,
+    convId: resume.convId,
     keep: ctx.config.hcKeep === true,
     labels,
   });
@@ -255,9 +264,9 @@ async function waitForHcReclaimExit(ctx, hcBin, targetName) {
   return false;
 }
 
-function removeStaleTerminal(ctx, hcBin, targetName) {
+function removeStaleTerminal(ctx, hcBin, targetName, observedConvId = "") {
   const rmRun = runHcCmd(ctx.spawnImpl, { hcBin, args: ["rm", targetName], cwd: ctx.cwd, timeout: 10_000 });
-  if (!isRunFail(rmRun)) return { ok: true, reclaimed: true };
+  if (!isRunFail(rmRun)) return { ok: true, reclaimed: true, observedConvId };
   return failHcAutostart(ctx, {
     reason: "hc_reclaim_rm_failed",
     strategy: "native",
@@ -267,7 +276,7 @@ function removeStaleTerminal(ctx, hcBin, targetName) {
   });
 }
 
-async function killAndRemoveStaleShell(ctx, hcBin, targetName) {
+async function killAndRemoveStaleShell(ctx, hcBin, targetName, observedConvId = "") {
   const killRun = runHcCmd(ctx.spawnImpl, { hcBin, args: ["kill", targetName], cwd: ctx.cwd, timeout: 10_000 });
   if (isRunFail(killRun)) {
     return failHcAutostart(ctx, {
@@ -286,12 +295,35 @@ async function killAndRemoveStaleShell(ctx, hcBin, targetName) {
       error: `Timed out waiting for stale shell terminal "${targetName}" to exit after hc kill.`,
     });
   }
-  return removeStaleTerminal(ctx, hcBin, targetName);
+  return removeStaleTerminal(ctx, hcBin, targetName, observedConvId);
+}
+
+function readObservedConvForReclaim(detail, targetName, ctx) {
+  const convLabel = readHcConversationLabel(detail, { target: targetName, stderr: ctx.deps?.stderr });
+  return convLabel.valid ? convLabel.value : "";
+}
+
+function buildTargetOccupiedFailure(ctx, targetName) {
+  return failHcAutostart(ctx, {
+    reason: "target_name_occupied",
+    strategy: "native",
+    launchMethod: "hc_run",
+    error: `Live non-shell terminal already occupies target name "${targetName}".`,
+  });
+}
+
+async function reclaimExistingTerminal(ctx, hcBin, targetName, detailRes) {
+  const recycleLock = readHcRecycleLock(detailRes.terminal);
+  if (recycleLock) return { ok: false, deferred: true, reason: "recycle_locked", recycleLock };
+  const observedConvId = readObservedConvForReclaim(detailRes.terminal, targetName, ctx);
+  if (isHcTerminalExited(detailRes)) return removeStaleTerminal(ctx, hcBin, targetName, observedConvId);
+  if (!isBareShellHcTerminal(detailRes.terminal)) return buildTargetOccupiedFailure(ctx, targetName);
+  return killAndRemoveStaleShell(ctx, hcBin, targetName, observedConvId);
 }
 
 async function reclaimStaleShellIfPresent(ctx, hcBin, targetName) {
   const detailRes = probeHcTerminalDetail({ hcBin, target: targetName, cwd: ctx.cwd, spawnImpl: ctx.spawnImpl });
-  if (detailRes.notFound) return { ok: true, reclaimed: false };
+  if (detailRes.notFound) return { ok: true, reclaimed: false, observedConvId: "" };
   if (!detailRes.ok) {
     return failHcAutostart(ctx, {
       reason: "hc_get_failed",
@@ -300,18 +332,7 @@ async function reclaimStaleShellIfPresent(ctx, hcBin, targetName) {
       error: `Failed to inspect existing herdr-core terminal "${targetName}" before launch.`,
     });
   }
-  const recycleLock = readHcRecycleLock(detailRes.terminal);
-  if (recycleLock) return { ok: false, deferred: true, reason: "recycle_locked", recycleLock };
-  if (isHcTerminalExited(detailRes)) return removeStaleTerminal(ctx, hcBin, targetName);
-  if (!isBareShellHcTerminal(detailRes.terminal)) {
-    return failHcAutostart(ctx, {
-      reason: "target_name_occupied",
-      strategy: "native",
-      launchMethod: "hc_run",
-      error: `Live non-shell terminal already occupies target name "${targetName}".`,
-    });
-  }
-  return killAndRemoveStaleShell(ctx, hcBin, targetName);
+  return reclaimExistingTerminal(ctx, hcBin, targetName, detailRes);
 }
 
 async function runHcNativeAutostart(ctx, hcBin, targetName, agentKind) {
@@ -319,7 +340,7 @@ async function runHcNativeAutostart(ctx, hcBin, targetName, agentKind) {
   if (!reclaim.ok) return reclaim;
   const run = runHcCmd(ctx.spawnImpl, {
     hcBin,
-    args: buildNativeArgsForCtx(ctx, targetName, agentKind),
+    args: buildNativeArgsForCtx(ctx, targetName, agentKind, reclaim.observedConvId || ""),
     cwd: ctx.cwd,
     timeout: Math.min(30_000, ctx.opts.herdrAutostartTimeoutMs),
   });

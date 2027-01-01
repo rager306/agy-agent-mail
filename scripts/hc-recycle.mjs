@@ -25,6 +25,7 @@ import {
   probeHcTerminalDetail,
   probeHcTerminalScreen,
   probePreferredHcRecycleLock,
+  readHcConversationLabel,
   readHcRecycleLock,
   resolveHcTerminalStatus,
   runHcCmd,
@@ -186,13 +187,21 @@ function resolveLaunchName(ctx, opts, info) {
   return explicit || normalizeHcLaunchName(info.detail?.name || ctx.wsConfig.agent);
 }
 
+function resolveHcRestartArgs({ info, ctx, opts, buildRestartArgsFn }) {
+  const resumeMode = opts.resumeMode || "continue";
+  if (resumeMode === "fresh") {
+    return buildRestartArgsFn("fresh", "", info.agentKind);
+  }
+  const convLabel = readHcConversationLabel(info.detail, { target: info.target, stderr: ctx.deps?.stderr });
+  if (convLabel.valid) {
+    return buildRestartArgsFn("conversation", convLabel.value, info.agentKind);
+  }
+  return buildRestartArgsFn(resumeMode, ctx.wsConfig.conversationAnchorId || "", info.agentKind);
+}
+
 function buildHcRecycleCommands({ info, ctx, opts, pre, buildRestartArgsFn }) {
   const launchName = resolveLaunchName(ctx, opts, info);
-  const restartArgs = buildRestartArgsFn(
-    opts.resumeMode || "continue",
-    ctx.wsConfig.conversationAnchorId || "",
-    info.agentKind,
-  );
+  const restartArgs = resolveHcRestartArgs({ info, ctx, opts, buildRestartArgsFn });
   const keep = info.detail?.keep === true || ctx.wsConfig.hcKeep === true;
   const labels = buildHcWorkspaceLabels({
     existingLabels: info.detail?.labels,

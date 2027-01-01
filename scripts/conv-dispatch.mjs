@@ -10,12 +10,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import {
-  buildHerdrSessionArgs,
-  extractHeadlessConversationId,
-  formatCliServerRunState,
-  isUnsupportedWinCmdShim,
-} from "./cli-surface.mjs";
+import { extractHeadlessConversationId, formatCliServerRunState, isUnsupportedWinCmdShim } from "./cli-surface.mjs";
 import { createConversation, resolveConversationEnv } from "./conv-client.mjs";
 import { normalizeHcLaunchName, runHcCmd } from "./hc-surface.mjs";
 import { DEFAULT_HC_BIN, fetchInbox, normalizeSurface, redactSecretsSingleLine } from "./mail-lib.mjs";
@@ -29,7 +24,6 @@ import {
   validateTargetProjectId,
 } from "./watcher-conversation.mjs";
 import { findHcTargetTerminal } from "./watcher-hc.mjs";
-import { findHerdrTargetPane } from "./watcher-modes.mjs";
 import { execSyncSafe } from "./watcher-state.mjs";
 
 export function failDispatch(reason, extra = {}) {
@@ -279,86 +273,9 @@ function dispatchCliServer(ctx, opts, message) {
   return runHeadlessSurfaceDispatch({ ctx, opts, message, surface: "cli-server", forceAgy: true, extra });
 }
 
-function buildHerdrDryRun({ ctx, herdrBin, herdrSession, paneId, action, argv, message }) {
-  const output = {
-    event: "agent_mail_conv_dispatch_dry_run",
-    surface: "cli-herdr",
-    workspace: ctx.ws.workspaceKey,
-    agent: ctx.wsConfig.agent,
-    action,
-    paneId,
-    bin: herdrBin,
-    argv,
-    message: summarizeMessage(message),
-  };
-  if (herdrSession) output.herdrSession = herdrSession;
-  return { ok: true, exitCode: 0, output };
-}
-
-function buildHerdrDispatchOutcome(params) {
-  const { ctx, herdrBin, herdrSession, message, paneId, action, argv, run } = params;
-  if (isRunFailure(run)) {
-    const extra = {
-      surface: "cli-herdr",
-      action,
-      paneId,
-      exitStatus: run?.status ?? null,
-      error: formatRunFailureTail(run),
-    };
-    if (herdrSession) extra.herdrSession = herdrSession;
-    return failDispatch("herdr_dispatch_failed", extra);
-  }
-  const output = {
-    event: "agent_mail_conv_dispatched",
-    surface: "cli-herdr",
-    workspace: ctx.ws.workspaceKey,
-    agent: ctx.wsConfig.agent,
-    action,
-    paneId,
-    bin: herdrBin,
-    argv,
-    message: summarizeMessage(message),
-  };
-  if (herdrSession) output.herdrSession = herdrSession;
-  return { ok: true, exitCode: 0, output };
-}
-
-function buildHerdrDispatchSpec(ctx, opts, message, target) {
-  const paneId = target.pane.pane_id;
-  const herdrSession = target.herdrSession || opts.herdrSession || ctx.wsConfig.herdrSession || "";
-  const action = opts.herdrSubmit ? "submit" : "stage";
-  const promptText = buildDispatchPrompt(ctx.wsConfig, [message]);
-  const subargs = opts.herdrSubmit
-    ? ["agent", "prompt", paneId, promptText]
-    : ["pane", "send-text", paneId, promptText];
-  return { paneId, herdrSession, action, argv: buildHerdrSessionArgs(herdrSession, subargs) };
-}
-
-function dispatchCliHerdr(ctx, opts, message) {
-  const herdrBin = opts.herdrBin || "herdr";
-  const platform = resolvePlatform(ctx);
-  if (isUnsupportedWinCmdShim(platform, herdrBin)) {
-    return failDispatch("unsupported_cmd_shim", { surface: "cli-herdr", bin: herdrBin });
-  }
-  const cwd = resolveWorkspaceCwd(ctx);
-  const spawnImpl = resolveSpawn(ctx);
-  const target = findHerdrTargetPane({
-    herdrBin,
-    herdrSession: opts.herdrSession || ctx.wsConfig.herdrSession || "",
-    herdrPane: opts.herdrPane || "",
-    cwd,
-    platform,
-    spawnImpl,
-  });
-  if (!target.ok) {
-    const reason = target.reason === "pane_busy" ? "deferred_busy" : target.reason;
-    return failDispatch(reason, { surface: "cli-herdr", workspace: ctx.ws.workspaceKey });
-  }
-
-  const spec = buildHerdrDispatchSpec(ctx, opts, message, target);
-  if (opts.dryRun) return buildHerdrDryRun({ ctx, herdrBin, ...spec, message });
-  const run = execSyncSafe(spawnImpl, { bin: herdrBin, args: spec.argv, cwd, timeout: 15_000 });
-  return buildHerdrDispatchOutcome({ ctx, herdrBin, ...spec, message, run });
+async function dispatchCliHerdrLazy(ctx, opts, message) {
+  const legacy = await import("./herdr-legacy-adapter.mjs");
+  return legacy.dispatchCliHerdr(ctx, opts, message);
 }
 
 function resolveDispatchSurface(opts, wsConfig) {
@@ -443,7 +360,7 @@ function dispatchCliHc(ctx, opts, message) {
 const SURFACE_DISPATCHERS = {
   "ide-conversation": dispatchIdeConversation,
   "cli-server": dispatchCliServer,
-  "cli-herdr": dispatchCliHerdr,
+  "cli-herdr": dispatchCliHerdrLazy,
   "cli-hc": dispatchCliHc,
   "cli-dispatch": (ctx, opts, message) =>
     runHeadlessSurfaceDispatch({ ctx, opts, message, surface: "cli-dispatch", forceAgy: false }),

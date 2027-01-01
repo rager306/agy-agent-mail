@@ -14,13 +14,8 @@ import {
   DEFAULT_RSS_WARN_MIB,
   formatCliServerRunState,
   formatRssCell,
-  isOmpHerdrAgent,
-  matchHerdrWorkspacePane,
   probeAgyConversations,
   probeCliServer,
-  probeHerdrPaneProcessInfo,
-  probeHerdrSnapshot,
-  probeOmpPaneScreenBusy,
 } from "./cli-surface.mjs";
 import { getConversation, isConversationBusy, listConversations, resolveConversationEnv } from "./conv-client.mjs";
 import { executeSurfaceDispatch, failDispatch } from "./conv-dispatch.mjs";
@@ -178,6 +173,9 @@ const BOOL_SETTERS = {
   },
   "--force-idle": (o) => {
     o.forceIdle = true;
+  },
+  "--fresh": (o) => {
+    o.resumeMode = "fresh";
   },
 };
 
@@ -570,59 +568,9 @@ function resolveEffectiveRssWarnMiB(opts, env) {
     : DEFAULT_RSS_WARN_MIB;
 }
 
-function hasValidProcRss(proc) {
-  return Boolean(proc?.ok && (proc.agentFound || proc.agyFound) && proc.rssMiB !== null);
-}
-
-function formatHerdrProcFields(proc, warnMiB) {
-  const fields = {
-    pid: proc.pid,
-    rss_mib: proc.rssMiB,
-    swap_mib: proc.swapMiB ?? 0,
-    uptime_s: proc.uptimeSec ?? null,
-    rss_warn: warnMiB > 0 && proc.rssMiB >= warnMiB,
-    rss: formatRssCell(proc.rssMiB, warnMiB),
-  };
-  if (proc.agentKind) fields.agent_kind = proc.agentKind;
-  return fields;
-}
-
-function probeHerdrRowProcess({ hit, ws, probes, dir, platform }) {
-  return probeHerdrPaneProcessInfo({
-    ...probes.herdrProcOpts,
-    herdrSession: hit.herdrSession || ws.config.herdrSession || "",
-    paneId: hit.paneId,
-    agentKind: hit.agentKind,
-    cwd: dir,
-    platform,
-  });
-}
-
-function needsOmpScreenProbe(hit, probes) {
-  if (!hit.pane || hit.busy) return false;
-  return Boolean(probes.herdrProcOpts) && isOmpHerdrAgent(hit.agentKind);
-}
-
-function resolveHerdrRowRunState({ hit, ws, probes, dir }) {
-  if (!needsOmpScreenProbe(hit, probes)) return hit.status;
-  const screen = probeOmpPaneScreenBusy({
-    ...probes.herdrProcOpts,
-    herdrSession: hit.herdrSession || ws.config.herdrSession || "",
-    paneId: hit.paneId,
-    cwd: dir,
-  });
-  return screen.busy ? "HERDR_WORKING" : hit.status;
-}
-
 function buildHerdrSurfaceCells(ws, probes, platform) {
-  const dir = ws.config.workspaceDir || ws.workspaceKey;
-  const hit = matchHerdrWorkspacePane(probes.herdr, dir, platform, ws.config.herdrSession || "");
-  const runState = resolveHerdrRowRunState({ hit, ws, probes, dir });
-  const base = { active_conv: hit.conversationId || hit.paneId || "-", runState, updated: "-" };
-  if (!hit.pane || !probes.herdrProcOpts) return base;
-  const proc = probeHerdrRowProcess({ hit, ws, probes, dir, platform });
-  if (!hasValidProcRss(proc)) return base;
-  return { ...base, ...formatHerdrProcFields(proc, probes.rssWarnMiB ?? DEFAULT_RSS_WARN_MIB) };
+  if (!probes.legacyHerdr) return { active_conv: "-", runState: "HERDR_UNAVAILABLE", updated: "-" };
+  return probes.legacyHerdr.buildHerdrSurfaceCells(ws, probes, platform);
 }
 
 function buildCliDispatchCells(config, probes) {
@@ -797,18 +745,21 @@ function buildCliServerSummary(probe) {
   };
 }
 
-function runNonIdeSurfaceProbes(req, opts, deps, probeCwd) {
+async function runNonIdeSurfaceProbes(req, opts, deps, probeCwd) {
   const agySpec = { agyBin: opts.agyBin, cwd: probeCwd, spawnImpl: deps.spawnImpl, timeoutMs: opts.timeoutMs };
   const effectiveHcBin = opts.hcBin || req.firstHcBin || DEFAULT_HC_BIN;
+  const legacyHerdr = req.needsHerdr ? await import("./herdr-legacy-adapter.mjs") : null;
   return {
+    legacyHerdr,
     cliServer: req.needsCliServer ? probeCliServer(agySpec) : null,
     cliConvs: req.needsCliConvs ? probeAgyConversations(agySpec) : null,
-    herdr: req.needsHerdr
-      ? probeHerdrSnapshot({
+    herdr: legacyHerdr
+      ? legacyHerdr.probeHerdrSnapshot({
           herdrBin: opts.herdrBin,
           herdrSession: opts.herdrSession || "",
           cwd: probeCwd,
           spawnImpl: deps.spawnImpl,
+          stderr: deps.stderr,
         })
       : null,
     hc: req.needsHc ? probeHcSnapshot({ hcBin: effectiveHcBin, cwd: probeCwd, spawnImpl: deps.spawnImpl }) : null,
@@ -872,7 +823,7 @@ export async function runStatusCommand(opts, env = process.env, deps = {}) {
     needsLsFetch ? fetchProjectConversationBuckets(convOpts, req.ideWorkspaces) : Promise.resolve(null),
   ]);
 
-  const nonIde = runNonIdeSurfaceProbes(req, opts, deps, deps.cwd || process.cwd());
+  const nonIde = await runNonIdeSurfaceProbes(req, opts, deps, deps.cwd || process.cwd());
   const lsMeta = buildLsStatusMeta(lsEnv, lsData);
   const probes = buildStatusProbes({ req, opts, env, deps, nonIde, lsMeta, lsData });
   const rows = workspaces.map((ws) => buildStatusRow({ ws, inboxMap, probes, platform }));
@@ -945,6 +896,7 @@ export function printConvStatusHelp() {
       "  --min-rss-mib <N>         Minimum RSS in MiB required for recycle (default: 2560)",
       "  --force-idle              Allow recycle regardless of RSS threshold (still refuses busy/dirty panes)",
       "  --resume-mode <mode>      Restart mode for recycle: continue (-c, default), conversation, or fresh",
+      "  --fresh                   Shorthand for --resume-mode fresh (ignores observed agy.conv label)",
       "  --apply                   Execute graceful idle-only recycle (default is safe preview)",
       "  --project-id <id>         Override target Antigravity projectId (ide-conversation)",
       "  --anchor-id <id>          Override target Antigravity anchor conversationId",

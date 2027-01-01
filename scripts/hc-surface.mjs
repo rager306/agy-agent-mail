@@ -29,6 +29,8 @@ const HC_IDLE_STATES = new Set(["idle", "done"]);
 const HC_BUSY_STATES = new Set(["working", "blocked"]);
 export const HC_PRESERVED_LABEL_KEYS = Object.freeze(["agent", "tier", "factory", "herdr.space", "herdr.tab"]);
 export const HC_RECYCLE_LOCK_LABEL = "recycle_lock";
+export const HC_CONV_LABEL = "agy.conv";
+export const SAFE_HC_CONV_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{7,127}$/;
 const HC_PRESERVED_LABEL_SET = new Set(HC_PRESERVED_LABEL_KEYS);
 const HC_SPACE_LABEL_KEYS = new Set(["herdr.space", "herdr.tab"]);
 const SHELL_PROC_NAMES = new Set(["bash", "sh", "zsh", "fish", "dash", "pwsh", "powershell", "cmd"]);
@@ -247,6 +249,46 @@ function findRawHcLabelValue(rawLabels, targetKey) {
 
 export function readHcRecycleLock(detail) {
   return findRawHcLabelValue(detail?.labels, HC_RECYCLE_LOCK_LABEL);
+}
+
+/**
+ * Strictly validate an `agy.conv` label value before passing it to `agy`/`omp`.
+ * Rejects leading dashes, traversal sequences, whitespace, and shell metacharacters.
+ * @param {unknown} raw
+ * @returns {{ valid: boolean, value: string, malformed: boolean }}
+ */
+export function validateHcConversationId(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return { valid: false, value: "", malformed: false };
+  if (trimmed.includes("..") || !SAFE_HC_CONV_ID_RE.test(trimmed)) {
+    return { valid: false, value: "", malformed: true };
+  }
+  return { valid: true, value: trimmed, malformed: false };
+}
+
+/**
+ * Read and strictly validate the local `agy.conv` label on an `hc` terminal.
+ * Emits a redacted stderr warning when a malformed value is encountered and
+ * falls back fail-closed (`valid: false`, `value: ""`).
+ * @param {any} detail
+ * @param {{ target?: string, stderr?: { write: Function } | null, warn?: boolean }} [opts]
+ * @returns {{ valid: boolean, value: string, malformed: boolean }}
+ */
+export function readHcConversationLabel(detail, opts = {}) {
+  const raw = findRawHcLabelValue(detail?.labels, HC_CONV_LABEL);
+  const res = validateHcConversationId(raw);
+  if (res.malformed && opts.warn !== false) {
+    const stream = opts.stderr ?? process.stderr;
+    const ref = String(opts.target || getHcTargetRef(detail) || "unknown").slice(0, 64);
+    try {
+      stream?.write(
+        `Warning: ignoring malformed ${HC_CONV_LABEL} label on hc terminal "${ref}" (length=${raw.length}); falling back to configured bootResumeMode.\n`,
+      );
+    } catch {
+      // fail open on closed stderr
+    }
+  }
+  return res;
 }
 
 export function isHcRecycleLocked(detail) {
