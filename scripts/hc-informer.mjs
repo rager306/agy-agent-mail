@@ -487,7 +487,6 @@ function attachStreamLifecycle(ctx, child, scheduler, finish) {
       emitDiag(ctx.stderrWrite, { event: "hc_informer_heartbeat_timeout", timeoutMs: ctx.opts.heartbeatTimeoutMs });
       finish(1, "heartbeat_timeout");
     }, ctx.opts.heartbeatTimeoutMs);
-    hbTimer.unref?.();
   };
 
   resetHeartbeat();

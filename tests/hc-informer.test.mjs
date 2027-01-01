@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -323,4 +324,25 @@ test("rotateShadowLogIfNeeded rotates oversized shadow log and prunes expired ar
   assert.equal(fs.existsSync(path.join(dir, `shadow.${nowMs}.ndjson`)), true);
   assert.equal(fs.existsSync(path.join(dir, `shadow.${oldTs}.ndjson`)), false);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("heartbeat watchdog keeps event loop alive without external ref'd handles", () => {
+  const scriptUrl = new URL("../scripts/hc-informer.mjs", import.meta.url).href;
+  const probe = [
+    'import { EventEmitter } from "node:events";',
+    'import { PassThrough } from "node:stream";',
+    `import { parseInformerArgs, runHcInformer } from ${JSON.stringify(scriptUrl)};`,
+    'const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), killed: false, kill() { this.killed = true; this.stdout.end(); this.emit("close", 0, "SIGTERM"); } });',
+    "let resolved = false;",
+    'process.on("beforeExit", () => { if (!resolved) process.exit(42); });',
+    'const res = await runHcInformer(parseInformerArgs(["--shadow", "--heartbeat-timeout-ms", "120"]), {}, { spawnImpl: () => child, stderrWrite: () => {}, registerSignals: false });',
+    "resolved = true;",
+    "process.stdout.write(JSON.stringify({ exitCode: res.exitCode, reason: res.reason }));",
+  ].join("\n");
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", probe], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(run.status, 0, `expected clean resolution, got status=${run.status} stderr=${run.stderr}`);
+  assert.deepEqual(JSON.parse(run.stdout), { exitCode: 1, reason: "heartbeat_timeout" });
 });
