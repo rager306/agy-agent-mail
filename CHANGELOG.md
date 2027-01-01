@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.11.0
+
+- **Opt-in `herdr-core` (`hc events --json`) shadow mail informer and comparison report (`scripts/hc-informer-core.mjs`, `scripts/hc-informer.mjs`, `scripts/hc-shadow-report.mjs`, `scripts/mail-runtime.mjs`):**
+  - Added pure Sans-I/O stream cache, deliverability classifier (`idle` and `done` deliverable; `working`, `blocked`, `error`, missing status, exited, and `recycle_locked` non-deliverable), `missed` gap + fresh-snapshot rebuild with stale `seq` filtering, turn-aware `(address, message_id)` deduplication, and strict 5-field DLP-safe record builder (`ts`, `address`, `message_id`, `state`, `decision`) in `scripts/hc-informer-core.mjs`.
+  - Added standalone opt-in `scripts/hc-informer.mjs` (off by default; requires `--shadow` or `AGY_AGENT_MAIL_HC_INFORMER=shadow`) that subscribes to `hc events --json` (`shell: false`, zero `hc ls`/`hc get`/`hc send` calls), enforces a configurable heartbeat liveness watchdog (`--heartbeat-timeout-ms`, default `45000`), re-verifies live terminal state after async `fetch_inbox` calls, and appends rotated DLP-safe NDJSON records under `<informerDir>/shadow.ndjson` with persisted dedupe state in `<informerDir>/state.json`.
+  - Added `scripts/hc-shadow-report.mjs` to pair timer delivery logs (`agent_mail_hc_submitted` / `agent_mail_hc_fyi_submitted` from JSONL or `journalctl`) with shadow informer records, computing paired latency gap statistics (`min`, `median`, `p90`, `max`), unmatched timer deliveries, unmatched informer records, and any shadow record made while `working` or `blocked`.
+  - Extended `resolveDataDirs()` in `scripts/mail-runtime.mjs` with `informerDir`. Existing `mail-watcher.mjs` and `cli-herdr` behavior remain unchanged.
+
 ## 1.10.2
 
 - **Honored `herdr-core` `labels.recycle_lock` across `mail-watcher.mjs` and `conv-status.mjs` (`scripts/hc-surface.mjs`, `scripts/cli-surface.mjs`, `scripts/watcher-hc.mjs`, `scripts/watcher-herdr-autostart.mjs`, `scripts/hc-recycle.mjs`, `scripts/conv-dispatch.mjs`, `scripts/conv-status.mjs`):**
