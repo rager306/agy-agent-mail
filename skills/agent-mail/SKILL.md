@@ -122,3 +122,11 @@ Separate roles cleanly: **Agent Mail = durable cross-repo contracts & ACK audit*
   # Safe idle-only recycle for a high-RSS Herdr worker (preview by default; pass --apply to execute)
   node scripts/conv-status.mjs recycle --workspace worker-a --min-rss-mib 2560
   ```
+- **Opt-in `hc` shadow informer & comparison report (off by default):**
+  ```bash
+  # Opt-in shadow-mode hc events informer (sends nothing; writes 5-field DLP-safe NDJSON)
+  node scripts/hc-informer.mjs --shadow --herdr-submit --herdr-fyi-submit --heartbeat-timeout-ms 45000
+
+  # Compare shadow informer records against timer deliveries
+  node scripts/hc-shadow-report.mjs --format text
+  ```

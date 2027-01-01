@@ -379,6 +379,7 @@ export function resolveDataDirs(env = process.env, opts = {}) {
     baseDir: base,
     stateDir: path.join(base, "state"),
     watcherDir: path.join(base, "watcher"),
+    informerDir: path.join(base, "informer"),
   };
 }
 
