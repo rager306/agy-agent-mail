@@ -269,7 +269,9 @@ function appendExpandedDeliveries(out, payload, tsMs) {
   const messages = Array.isArray(payload.messages) ? payload.messages : [];
   for (const m of messages) {
     const id = parsePositiveSafeInt(m?.id);
-    if (id !== null) out.push({ ts: new Date(tsMs).toISOString(), tsMs, target, message_id: id });
+    if (id === null) continue;
+    const createdTsMs = parseFlexibleTimestamp(m?.created_ts);
+    out.push({ ts: new Date(tsMs).toISOString(), tsMs, target, message_id: id, createdTsMs });
   }
 }
 
@@ -384,12 +386,13 @@ function collectStateViolations(shadowRecords) {
   return out;
 }
 
-function findMatchingShadowIndex({ shadowRecords, usedIndices, delivery, timerAddr, windows }) {
+function findMatchingShadowIndices({ shadowRecords, usedIndices, delivery, timerAddr, windows }) {
+  const matched = [];
   for (let i = 0; i < shadowRecords.length; i += 1) {
     if (usedIndices.has(i)) continue;
-    if (isCandidateShadowMatch({ shadow: shadowRecords[i], delivery, timerAddr, windows })) return i;
+    if (isCandidateShadowMatch({ shadow: shadowRecords[i], delivery, timerAddr, windows })) matched.push(i);
   }
-  return -1;
+  return matched;
 }
 
 function collectInformerOnly(shadowRecords, usedShadow) {
@@ -413,21 +416,41 @@ function buildPairedEntry(shadow, delivery) {
   };
 }
 
+function buildTimerOnlyEntry(delivery, timerAddr) {
+  const entry = { ts: delivery.ts, address: timerAddr || "unmapped", message_id: delivery.message_id };
+  if (Number.isFinite(delivery.createdTsMs)) entry.delivery_age_ms = delivery.tsMs - delivery.createdTsMs;
+  return entry;
+}
+
+function buildShadowRecheckEntry(shadow, delivery) {
+  return {
+    ts: shadow.ts,
+    address: shadow.address,
+    message_id: shadow.message_id,
+    timer_ts: delivery.ts,
+    state: shadow.state,
+  };
+}
+
 function pairTimerDeliveries({ shadowRecords, timerDeliveries, addressMap, windows }) {
   const usedShadow = new Set();
   const paired = [];
+  const shadowRechecks = [];
   const timerOnly = [];
   for (const delivery of timerDeliveries) {
     const timerAddr = resolveTimerAddress(delivery, addressMap);
-    const idx = findMatchingShadowIndex({ shadowRecords, usedIndices: usedShadow, delivery, timerAddr, windows });
-    if (idx === -1) {
-      timerOnly.push({ ts: delivery.ts, address: timerAddr || "unmapped", message_id: delivery.message_id });
-    } else {
-      usedShadow.add(idx);
-      paired.push(buildPairedEntry(shadowRecords[idx], delivery));
+    const indices = findMatchingShadowIndices({ shadowRecords, usedIndices: usedShadow, delivery, timerAddr, windows });
+    if (indices.length === 0) {
+      timerOnly.push(buildTimerOnlyEntry(delivery, timerAddr));
+      continue;
+    }
+    for (const idx of indices) usedShadow.add(idx);
+    paired.push(buildPairedEntry(shadowRecords[indices[0]], delivery));
+    for (const extraIdx of indices.slice(1)) {
+      shadowRechecks.push(buildShadowRecheckEntry(shadowRecords[extraIdx], delivery));
     }
   }
-  return { paired, timerOnly, informerOnly: collectInformerOnly(shadowRecords, usedShadow) };
+  return { paired, shadowRechecks, timerOnly, informerOnly: collectInformerOnly(shadowRecords, usedShadow) };
 }
 
 export function compareShadowAndTimer({
@@ -439,7 +462,7 @@ export function compareShadowAndTimer({
 }) {
   const windows = { leadWindowMs, lagWindowMs };
   const stateViolations = collectStateViolations(shadowRecords);
-  const { paired, timerOnly, informerOnly } = pairTimerDeliveries({
+  const { paired, shadowRechecks, timerOnly, informerOnly } = pairTimerDeliveries({
     shadowRecords,
     timerDeliveries,
     addressMap,
@@ -451,6 +474,7 @@ export function compareShadowAndTimer({
       shadow_records: shadowRecords.length,
       timer_deliveries: timerDeliveries.length,
       paired_count: paired.length,
+      shadow_recheck_count: shadowRechecks.length,
       timer_only_count: timerOnly.length,
       informer_only_count: informerOnly.length,
       state_violation_count: stateViolations.length,
@@ -459,6 +483,7 @@ export function compareShadowAndTimer({
     },
     latency_stats: latencyStats,
     paired,
+    shadow_rechecks: shadowRechecks,
     timer_only: timerOnly,
     informer_only: informerOnly,
     state_violations: stateViolations,
@@ -473,6 +498,7 @@ export function formatShadowReportText(report) {
     `  shadow_records:        ${s.shadow_records}`,
     `  timer_deliveries:      ${s.timer_deliveries}`,
     `  paired_count:          ${s.paired_count}`,
+    `  shadow_recheck_count:  ${s.shadow_recheck_count ?? 0}`,
     `  timer_only_count:      ${s.timer_only_count}`,
     `  informer_only_count:   ${s.informer_only_count}`,
     `  state_violation_count: ${s.state_violation_count}`,

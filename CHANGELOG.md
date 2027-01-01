@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.11.1
+
+- **Shadow report multi-turn re-check coalescing and optional `--idle-poll-ms` reconciliation (`scripts/hc-shadow-report.mjs`, `scripts/hc-informer.mjs`, `scripts/hc-informer-core.mjs`):**
+  - Updated `compareShadowAndTimer()` in `scripts/hc-shadow-report.mjs` to group additional shadow records for the same `(address, message_id)` inside a paired timer delivery window under `shadow_rechecks` (`summary.shadow_recheck_count`) rather than counting valid multi-turn shadow re-checks as false `informer_only` entries, and attached DLP-safe `delivery_age_ms` (from `created_ts` when present) on `timer_only` entries to distinguish short timer-preempted shadow races from missed deliveries.
+  - Added opt-in `--idle-poll-ms <ms>` (default `0` = heartbeat-only `15 s`) to `scripts/hc-informer.mjs` so already-`idle`/`done` cached terminals can be reconciled between `hc events --json` heartbeats without invoking `hc` subprocesses or duplicating sweeps on snapshot/heartbeat frames.
+
 ## 1.11.0
 
 - **Opt-in `herdr-core` (`hc events --json`) shadow mail informer and comparison report (`scripts/hc-informer-core.mjs`, `scripts/hc-informer.mjs`, `scripts/hc-shadow-report.mjs`, `scripts/mail-runtime.mjs`):**
