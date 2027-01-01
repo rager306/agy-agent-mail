@@ -175,3 +175,53 @@ test("parseSinceCutoffMs handles relative durations and resolveTimerAddress neve
   assert.equal(report.timer_only[0].address, "unmapped");
   assert.equal(JSON.stringify(report).includes("testbot"), false);
 });
+
+test("coalesces multi-turn shadow re-checks within a single timer delivery window and records timer_only delivery_age_ms", () => {
+  const shadowRecords = parseShadowRecordsText(
+    [
+      JSON.stringify({
+        ts: "2027-01-01T10:01:56.603Z",
+        address: "t5",
+        message_id: 740,
+        state: "done",
+        decision: "would_deliver",
+      }),
+      JSON.stringify({
+        ts: "2027-01-01T10:02:38.898Z",
+        address: "t5",
+        message_id: 740,
+        state: "done",
+        decision: "would_deliver",
+      }),
+    ].join("\n"),
+  );
+  const timerDeliveries = parseTimerDeliveriesText(
+    [
+      JSON.stringify({
+        ts: "2027-01-01T10:02:44.712Z",
+        event: "agent_mail_hc_fyi_submitted",
+        target: "t5",
+        messages: [{ id: 740, created_ts: "2027-01-01T09:09:11.862Z", subject: "SECRET_740" }],
+      }),
+      JSON.stringify({
+        ts: "2027-01-01T10:30:46.324Z",
+        event: "agent_mail_hc_submitted",
+        target: "t5",
+        messages: [{ id: 744, created_ts: "2027-01-01T10:30:42.052Z", subject: "SECRET_744" }],
+      }),
+    ].join("\n"),
+  );
+
+  const report = compareShadowAndTimer({ shadowRecords, timerDeliveries });
+  assert.equal(report.summary.paired_count, 1);
+  assert.equal(report.summary.shadow_recheck_count, 1);
+  assert.equal(report.summary.informer_only_count, 0);
+  assert.equal(report.summary.timer_only_count, 1);
+  assert.equal(report.paired[0].latency_gap_ms, 48_109);
+  assert.equal(report.shadow_rechecks.length, 1);
+  assert.equal(report.shadow_rechecks[0].message_id, 740);
+  assert.equal(report.shadow_rechecks[0].ts, "2027-01-01T10:02:38.898Z");
+  assert.equal(report.timer_only[0].message_id, 744);
+  assert.equal(report.timer_only[0].delivery_age_ms, 4_272);
+  assert.equal(JSON.stringify(report).includes("SECRET_"), false);
+});

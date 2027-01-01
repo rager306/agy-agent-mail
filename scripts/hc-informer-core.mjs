@@ -152,7 +152,7 @@ export function createInformerCache() {
   };
 }
 
-function collectDeliverableAddresses(terminalsMap) {
+export function collectDeliverableAddresses(terminalsMap) {
   const out = [];
   for (const [address, term] of terminalsMap.entries()) {
     if (classifyHcStreamTerminal(term).deliverable) out.push(address);

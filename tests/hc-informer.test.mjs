@@ -346,3 +346,73 @@ test("heartbeat watchdog keeps event loop alive without external ref'd handles",
   assert.equal(run.status, 0, `expected clean resolution, got status=${run.status} stderr=${run.stderr}`);
   assert.deepEqual(JSON.parse(run.stdout), { exitCode: 1, reason: "heartbeat_timeout" });
 });
+
+test("opt-in --idle-poll-ms discovers newly arrived mail for already-done terminals between heartbeats", async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hc-inf-idle-"));
+  const dataDir = path.join(homeDir, "data");
+  const cfgPath = makeTempConfig(homeDir);
+  const child = createFakeChild();
+  let currentMsgs = [];
+  let inboxCalls = 0;
+
+  const opts = parseInformerArgs([
+    "--shadow",
+    "--config",
+    cfgPath,
+    "--hc-bin",
+    "fake-hc",
+    "--herdr-submit",
+    "--heartbeat-timeout-ms",
+    "5000",
+    "--idle-poll-ms",
+    "80",
+  ]);
+  const runPromise = runHcInformer(
+    opts,
+    { HOME: homeDir, AGY_AGENT_MAIL_DATA_DIR: dataDir },
+    {
+      homeDir,
+      platform: "linux",
+      spawnImpl: () => child,
+      fetchImpl: makeMcpFetch(() => {
+        inboxCalls += 1;
+        return currentMsgs;
+      }),
+      stderrWrite: () => {},
+      registerSignals: false,
+    },
+  );
+
+  // Initial snapshot with terminal already done and empty inbox.
+  writeFrame(child, { seq: 1, terminals: [makeTerminal({ turn: 9 })] });
+  await delay(30);
+  assert.equal(inboxCalls, 1);
+
+  // New mail arrives without any hc state transition or heartbeat frame.
+  currentMsgs = [
+    {
+      id: 920,
+      from: "coordinator",
+      subject: "[GO] Arrive while idle",
+      importance: "high",
+      ack_required: true,
+      read_ts: null,
+    },
+  ];
+  await delay(130);
+  child.kill();
+  const res = await runPromise;
+
+  assert.ok(inboxCalls >= 2, `expected idle poll sweep, got ${inboxCalls}`);
+  assert.equal(res.recordsWritten, 1);
+  const records = fs
+    .readFileSync(path.join(dataDir, "informer", "shadow.ndjson"), "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+  assert.deepEqual(
+    records.map((r) => r.message_id),
+    [920],
+  );
+  fs.rmSync(homeDir, { recursive: true, force: true });
+});
