@@ -17,6 +17,7 @@ import {
   applyHcEventFrame,
   buildShadowRecord,
   classifyHcStreamTerminal,
+  collectDeliverableAddresses,
   createDedupeStore,
   createInformerCache,
   matchWorkspaceForCachedTerminal,
@@ -41,6 +42,7 @@ import { normalizeSeenIds } from "./watcher-args.mjs";
 import { watcherKey } from "./watcher-state.mjs";
 
 export const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
+export const DEFAULT_IDLE_POLL_MS = 0;
 export const DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_RETENTION_DAYS = 14;
 export const DEFAULT_MAX_ARCHIVES = 4;
@@ -60,6 +62,12 @@ function splitCsv(raw) {
     .filter(Boolean);
 }
 
+function parseIdlePollMs(raw) {
+  const n = Number.parseInt(String(raw ?? "").trim(), 10);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(60_000, Math.max(50, n));
+}
+
 function createDefaultInformerOpts() {
   return {
     shadow: false,
@@ -68,6 +76,7 @@ function createDefaultInformerOpts() {
     logFile: "",
     stateFile: "",
     heartbeatTimeoutMs: DEFAULT_HEARTBEAT_TIMEOUT_MS,
+    idlePollMs: DEFAULT_IDLE_POLL_MS,
     maxConcurrency: 4,
     timeoutMs: DEFAULT_WATCHER_TIMEOUT_MS,
     limit: 20,
@@ -139,6 +148,9 @@ const VAL_SETTERS = {
   "--heartbeat-timeout-ms": (o, v) => {
     o.heartbeatTimeoutMs = parseIntClamped(v, DEFAULT_HEARTBEAT_TIMEOUT_MS, 100, 300_000);
   },
+  "--idle-poll-ms": (o, v) => {
+    o.idlePollMs = parseIdlePollMs(v);
+  },
   "--max-concurrency": (o, v) => {
     o.maxConcurrency = parseIntClamped(v, 4, 1, 16);
   },
@@ -199,6 +211,7 @@ export function printInformerHelp(writeFn = (s) => process.stdout.write(s)) {
       "  --log-file <path>              Shadow NDJSON log path (default: <informerDir>/shadow.ndjson)",
       "  --state-file <path>            Persisted dedupe state path (default: <informerDir>/state.json)",
       "  --heartbeat-timeout-ms <ms>    Liveness timeout before non-zero exit (default: 45000)",
+      "  --idle-poll-ms <ms>            Optional extra inbox sweep cadence for cached idle/done terminals (default: 0 = heartbeat-only)",
       "  --max-concurrency <n>          Max parallel fetch_inbox calls (default: 4)",
       "  --timeout-ms <ms>              Per-request fetch_inbox timeout in ms (default: 5000)",
       "  --limit <n>                    Max messages inspected per inbox check (default: 20)",
@@ -479,8 +492,30 @@ function buildRuntimeContext(opts, env, deps) {
   };
 }
 
+function createIdlePoller(ctx, scheduler) {
+  if (!ctx.opts.idlePollMs) return { reset() {}, stop() {} };
+  let idleTimer = null;
+  const clear = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = null;
+  };
+  const schedule = () => {
+    clear();
+    if (ctx.stopped) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (ctx.stopped) return;
+      if (!ctx.cache.awaitingSnapshot) scheduler.enqueue(collectDeliverableAddresses(ctx.cache.terminals));
+      schedule();
+    }, ctx.opts.idlePollMs);
+    idleTimer.unref?.();
+  };
+  return { reset: schedule, stop: clear };
+}
+
 function attachStreamLifecycle(ctx, child, scheduler, finish) {
   let hbTimer = null;
+  const idlePoller = createIdlePoller(ctx, scheduler);
   const resetHeartbeat = () => {
     if (hbTimer) clearTimeout(hbTimer);
     hbTimer = setTimeout(() => {
@@ -499,10 +534,12 @@ function attachStreamLifecycle(ctx, child, scheduler, finish) {
     const res = applyHcEventFrame(ctx.cache, frame);
     for (const addr of res.workedAddresses) ctx.dedupe.markTerminalWorked(addr);
     scheduler.enqueue(res.checkAddresses);
+    if (res.kind === "snapshot" || res.kind === "heartbeat") idlePoller.reset();
   });
 
   return () => {
     if (hbTimer) clearTimeout(hbTimer);
+    idlePoller.stop();
     rl.close();
   };
 }
