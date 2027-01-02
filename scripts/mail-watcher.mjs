@@ -9,6 +9,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -44,8 +45,18 @@ import { buildRemoteMailRefusal, runCliServerMode, runRemoteMailSurfaceGuard } f
 import { annotateOnEarlyTriage, runConversationMode, selectUnannotatedEscalations } from "./watcher-conversation.mjs";
 import { findHcTargetTerminal, runHcMode } from "./watcher-hc.mjs";
 import { normalizeHerdrAgentName } from "./watcher-herdr-autostart.mjs";
-import { findHerdrTargetPane, runDecisionTriageStep, runDispatchMode, runHerdrMode } from "./watcher-modes.mjs";
+import { runDecisionTriageStep, runDispatchMode } from "./watcher-modes.mjs";
 import { acquireLock, emitNotifyResult, releaseLock, watcherKey } from "./watcher-state.mjs";
+
+function findHerdrTargetPane(spec) {
+  const req = createRequire(import.meta.url);
+  return req("./herdr-legacy-adapter.mjs").findHerdrTargetPane(spec);
+}
+
+async function runHerdrModeLazy(modeCtx) {
+  const legacy = await import("./herdr-legacy-adapter.mjs");
+  return legacy.runHerdrMode(modeCtx);
+}
 
 export {
   acquireLock,
@@ -167,7 +178,7 @@ function buildTriageExtras(triage) {
 
 const MODE_HANDLERS = {
   "remote-mail": runRemoteMailSurfaceGuard,
-  herdr: runHerdrMode,
+  herdr: runHerdrModeLazy,
   hc: runHcMode,
   conversation: runConversationMode,
   "cli-server": runCliServerMode,

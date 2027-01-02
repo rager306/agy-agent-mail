@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.12.0
+
+- **Validated `agy.conv` exact-conversation resume across `cli-hc` restart and reclaim paths (`scripts/hc-surface.mjs`, `scripts/cli-surface.mjs`, `scripts/hc-recycle.mjs`, `scripts/watcher-hc.mjs`, `scripts/conv-status.mjs`):**
+  - Added `HC_CONV_LABEL = "agy.conv"`, `validateHcConversationId`, and `readHcConversationLabel` (strict `/^[a-zA-Z0-9][a-zA-Z0-9._-]{7,127}$/` validation rejecting `..`, slashes, whitespace, leading dashes, and shell metacharacters with a redacted stderr warning and fail-closed fallback).
+  - Updated `hc-recycle.mjs` and `watcher-hc.mjs` (`reclaimStaleShellIfPresent` + `runHcNativeAutostart`) to automatically resume observed valid `agy.conv` via `agy --conversation <id>` (`omp --resume <id>`) unless `--fresh` / `resumeMode: "fresh"` is requested, keeping `agy.conv` strictly local (excluded from `HC_PRESERVED_LABEL_KEYS`, shadow logs, and Agent Mail payloads).
+  - Added `--fresh` shorthand for `--resume-mode fresh` to `conv-status.mjs`.
+- **Stage 1 public `cli-herdr` deprecation funnel (`scripts/herdr-legacy-adapter.mjs`, `scripts/cli-surface.mjs`, `scripts/watcher-modes.mjs`, `scripts/conv-dispatch.mjs`, `scripts/conv-recycle.mjs`, `scripts/conv-status.mjs`, `scripts/mail-watcher.mjs`):**
+  - Quarantined all legacy `herdr 0.9.5` probing, pane matching, staging/submitting, Wake-on-Mail autostart, and recycle orchestration behind lazily imported `scripts/herdr-legacy-adapter.mjs`, keeping `cli-hc` hot paths free of legacy `herdr` execution and warnings.
+  - Emits one bounded deprecation warning per process whenever `surface: "cli-herdr"` or `--mode herdr` is used, naming pinned release lines (`agy-agent-mail` `1.10.x`, `workflow-hygiene` `2.26.x`) and the `cli-hc` migration path while keeping existing `cli-herdr` functionality intact.
+
 ## 1.11.1
 
 - **Shadow report multi-turn re-check coalescing and optional `--idle-poll-ms` reconciliation (`scripts/hc-shadow-report.mjs`, `scripts/hc-informer.mjs`, `scripts/hc-informer-core.mjs`):**
